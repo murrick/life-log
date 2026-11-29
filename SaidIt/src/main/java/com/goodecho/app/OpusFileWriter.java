@@ -9,7 +9,6 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.util.zip.CRC32;
 
 public class OpusFileWriter implements Closeable {
 
@@ -138,7 +137,7 @@ public class OpusFileWriter implements Closeable {
                 byte[] prevPage = buildOggPage(lastPacket, lastPacketLen, samplesToGranule(lastPacketSamples), pageSeq++, false, false);
                 fileOut.write(prevPage);
             }
-            byte[] finalPage = buildOggPage(data, dataLen, samplesToGranule(granuleSamples), pageSeq++, false, true);
+            byte[] finalPage = buildOggPage(data, dataLen, samplesToGranule(Math.min(granuleSamples + 312L * sampleRate / 48000, ((granuleSamples + frameSize - 1) / frameSize) * frameSize)), pageSeq++, false, true);
             fileOut.write(finalPage);
             hasLastPacket = false;
         } else {
@@ -166,11 +165,11 @@ public class OpusFileWriter implements Closeable {
         byte[] data = new byte[encoded];
         System.arraycopy(packet, 0, data, 0, encoded);
 
-        commitFrame(data, encoded, isLast ? validSamples : totalValidSamples, isLast);
+        commitFrame(data, encoded, totalValidSamples, isLast);
     }
 
     private long samplesToGranule(long samples) {
-        return samples * 48000L / sampleRate + 312;
+        return samples * 48000L / sampleRate;
     }
 
     @Override
@@ -198,14 +197,15 @@ public class OpusFileWriter implements Closeable {
     }
 
     private byte[] buildOggPage(byte[] data, int dataLen, long granule, int seq, boolean bos, boolean eos) {
-        int segCount = (dataLen + 254) / 255;
+        int segCount = dataLen / 255 + 1;
+        if (segCount > 255) throw new IllegalArgumentException("Opus packet too large for one Ogg page");
         int headerLen = 27 + segCount;
         int pageLen = headerLen + dataLen;
         byte[] page = new byte[pageLen];
 
         page[0] = 'O'; page[1] = 'g'; page[2] = 'g'; page[3] = 'S';
         page[4] = 0;
-        page[5] = (byte) ((bos ? 1 : 0) | (eos ? 2 : 0));
+        page[5] = (byte) ((bos ? 2 : 0) | (eos ? 4 : 0));
         writeLE64(page, 6, granule);
         writeLE32(page, 14, 1);
         writeLE32(page, 18, seq);
@@ -220,13 +220,14 @@ public class OpusFileWriter implements Closeable {
 
         System.arraycopy(data, 0, page, 27 + segCount, dataLen);
 
-        CRC32 crc = new CRC32();
-        crc.update(page);
-        int crcVal = (int) crc.getValue();
-        page[22] = (byte) (crcVal & 0xFF);
-        page[23] = (byte) ((crcVal >> 8) & 0xFF);
-        page[24] = (byte) ((crcVal >> 16) & 0xFF);
-        page[25] = (byte) ((crcVal >> 24) & 0xFF);
+        int crc = 0;
+        for (byte value : page) {
+            crc ^= (value & 0xff) << 24;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc << 1) ^ ((crc & 0x80000000) != 0 ? 0x04c11db7 : 0);
+            }
+        }
+        writeLE32(page, 22, crc);
 
         return page;
     }
