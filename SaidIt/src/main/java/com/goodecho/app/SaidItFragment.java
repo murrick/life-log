@@ -550,8 +550,9 @@ public class SaidItFragment extends Fragment {
 
         PendingIntent pendingIntent = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE);
 
+        String appName = context.getString(R.string.app_name);
         NotificationCompat.Builder notificationBuilder = new NotificationCompat.Builder(context, YOUR_NOTIFICATION_CHANNEL_ID)
-                .setContentTitle(context.getString(R.string.recording_saved))
+                .setContentTitle(context.getString(R.string.recording_saved, appName))
                 .setContentText(outFile.getName())
                 .setSmallIcon(R.drawable.ic_stat_notify_recorded)
                 .setTicker(outFile.getName())

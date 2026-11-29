@@ -553,10 +553,12 @@ public class SaidItService extends Service {
         Intent intent = new Intent(this, SaidItActivity.class);
         PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
 
+        String appName = getString(R.string.app_name);
+        String title = getString(R.string.recording, appName);
         NotificationCompat.Builder notificationBuilder = new NotificationCompat.Builder(this, YOUR_NOTIFICATION_CHANNEL_ID)
-                .setContentTitle(getString(R.string.recording))
+                .setContentTitle(title)
                 .setSmallIcon(R.drawable.ic_stat_notify_recording)
-                .setTicker(getString(R.string.recording))
+                .setTicker(title)
                 .setContentIntent(pendingIntent)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setOngoing(true); // Ensure notification is ongoing
@@ -564,7 +566,7 @@ public class SaidItService extends Service {
         // Create the notification channel
         NotificationChannel channel = new NotificationChannel(
                 YOUR_NOTIFICATION_CHANNEL_ID,
-                "Recording Channel",
+                getString(R.string.recording_channel, appName),
                 NotificationManager.IMPORTANCE_DEFAULT
         );
         NotificationManager notificationManager = getSystemService(NotificationManager.class);

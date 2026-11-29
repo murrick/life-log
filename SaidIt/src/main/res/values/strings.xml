@@ -1,22 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <string name="app_name" translatable="false">good-echo</string>
+    <string name="app_name" translatable="false">LifeLog</string>
 
     <!-- Notifications -->
 
-    <string name="recording">Recording…</string>
-    <string name="recording_saved">Recording saved</string>
+    <string name="recording">%1$s — Recording…</string>
+    <string name="recording_saved">%1$s — Recording saved</string>
+    <string name="recording_channel">%1$s — Recording Channel</string>
     <string name="cant_create_file">Couldn\'t create output file: </string>
     <string name="error_during_writing_history_into">Error during writing audio history into: </string>
     <string name="error_during_recording_into">Error during recording into: </string>
 
     <!-- Main screen -->
 
-    <string name="listening_enabled_disable">Echo enabled</string>
-    <string name="listening_disabled_enable">Echo disabled</string>
+    <string name="listening_enabled_disable">LifeLog enabled</string>
+    <string name="listening_disabled_enable">LifeLog disabled</string>
 
-    <string name="listening_description">Echo lets you go back in time and record events from the past.</string>
+    <string name="listening_description">LifeLog lets you go back in time and record events from the past.</string>
 
     <string name="recorded_static">Recording is in progress. Already saved the most recent</string>
     <plurals name="recorded">
@@ -67,7 +68,7 @@
     <string name="upper_memory_limit_settings_end">settings.</string>
 
     <string name="read_more_at">If you want to know more read Frequently Asked Questions at</string>
-    <string name="rate_invite">Did you liked Echo? You can show your support by sponsoring it on GitHub.</string>
+    <string name="rate_invite">Like LifeLog? You can support the original Echo project by sponsoring it on GitHub.</string>
 
     <!-- Dialogs -->
 
@@ -93,7 +94,7 @@
     <string name="audio_memory_change">You can change it by tweaking:</string>
     <string name="option_a_used_ram">A) System memory in use</string>
     <string name="option_b_audio_quality">B) Sound quality</string>
-    <string name="used_ram_description">Echo and other apps use system memory to keep their data. Large system memory consumption may slow other apps.</string>
+    <string name="used_ram_description">LifeLog and other apps use system memory to keep their data. Large system memory consumption may slow other apps.</string>
     <string name="audio_quality_description">Quality of 8kHz is enough to recognize human speech. Higher options offer different tradeoffs between quality and memory consumption.</string>
     <string name="settings_return">Return</string>
     <string name="settings">Settings</string>
@@ -111,6 +112,6 @@
     <string name="save">Save</string>
     <string name="save_memory_limit_notice">Only %s will be saved.</string>
     <string name="permission_required">Permission required</string>
-    <string name="permission_required_message">Echo app requires permission to record and save audio. Please enable it in the settings.</string>
+    <string name="permission_required_message">LifeLog requires permission to record and save audio. Please enable it in the settings.</string>
 
 </resources>
