@@ -9,6 +9,7 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.Arrays;
 
 public class OpusFileWriter implements Closeable {
 
@@ -24,8 +25,11 @@ public class OpusFileWriter implements Closeable {
     private final byte[] pcmBuf;
     private int pcmBufBytes;
     private long totalValidSamples;
+    private long encodedSamples;
     private int pageSeq;
     private boolean headersWritten;
+    private int mode; // 1: fresh PCM encoder, 2: retained encoded packets
+    private int preSkip;
 
     private byte[] lastPacket;
     private int lastPacketLen;
@@ -60,7 +64,6 @@ public class OpusFileWriter implements Closeable {
         this.lastPacketSamples = 0;
         this.hasLastPacket = false;
 
-        writeHeaders();
     }
 
     private static int chooseFrameSize(int sampleRate) {
@@ -91,7 +94,7 @@ public class OpusFileWriter implements Closeable {
         System.arraycopy("OpusHead".getBytes(), 0, buf, 0, 8);
         buf[8] = 1;
         buf[9] = (byte) channels;
-        writeLE16(buf, 10, 312);
+        writeLE16(buf, 10, preSkip);
         writeLE32(buf, 12, sampleRate);
         writeLE16(buf, 16, 0);
         buf[18] = 0;
@@ -109,6 +112,8 @@ public class OpusFileWriter implements Closeable {
     }
 
     public void write(byte[] pcm, int offset, int count) throws IOException {
+        if (count == 0) return;
+        startMode(1);
         while (count > 0) {
             int avail = frameBytes - pcmBufBytes;
             int copy = Math.min(count, avail);
@@ -119,16 +124,28 @@ public class OpusFileWriter implements Closeable {
 
             if (pcmBufBytes == frameBytes) {
                 totalValidSamples += frameSize;
-                encodeAndCommit(frameSize, false);
+                encodeAndCommit(false);
             }
         }
     }
 
     public void writeFrame(byte[] frame, int offset, int length) throws IOException {
+        startMode(2);
         byte[] data = new byte[length];
         System.arraycopy(frame, offset, data, 0, length);
         totalValidSamples += OpusRingBuffer.FRAME_SIZE;
         commitFrame(data, length, totalValidSamples, false);
+    }
+
+    private void startMode(int requested) throws IOException {
+        if (mode != 0 && mode != requested) throw new IOException("Cannot mix PCM and encoded packets");
+        if (mode == 0) {
+            mode = requested;
+            // Retained packets have no authorized pre-roll: expose their complete decoded
+            // duration, including decoder warm-up and the original encoder delay.
+            preSkip = mode == 1 ? (int) samplesToGranule(encoder.getLookahead()) : 0;
+            writeHeaders();
+        }
     }
 
     private void commitFrame(byte[] data, int dataLen, long granuleSamples, boolean isLast) throws IOException {
@@ -137,7 +154,7 @@ public class OpusFileWriter implements Closeable {
                 byte[] prevPage = buildOggPage(lastPacket, lastPacketLen, samplesToGranule(lastPacketSamples), pageSeq++, false, false);
                 fileOut.write(prevPage);
             }
-            byte[] finalPage = buildOggPage(data, dataLen, samplesToGranule(Math.min(granuleSamples + 312L * sampleRate / 48000, ((granuleSamples + frameSize - 1) / frameSize) * frameSize)), pageSeq++, false, true);
+            byte[] finalPage = buildOggPage(data, dataLen, samplesToGranule(granuleSamples) + preSkip, pageSeq++, false, true);
             fileOut.write(finalPage);
             hasLastPacket = false;
         } else {
@@ -152,7 +169,7 @@ public class OpusFileWriter implements Closeable {
         }
     }
 
-    private void encodeAndCommit(int validSamples, boolean isLast) throws IOException {
+    private void encodeAndCommit(boolean isLast) throws IOException {
         byte[] packet = new byte[4096];
         int encoded;
         try {
@@ -165,7 +182,8 @@ public class OpusFileWriter implements Closeable {
         byte[] data = new byte[encoded];
         System.arraycopy(packet, 0, data, 0, encoded);
 
-        commitFrame(data, encoded, totalValidSamples, isLast);
+        encodedSamples += frameSize;
+        commitFrame(data, encoded, isLast ? totalValidSamples : encodedSamples, isLast);
     }
 
     private long samplesToGranule(long samples) {
@@ -174,17 +192,28 @@ public class OpusFileWriter implements Closeable {
 
     @Override
     public void close() throws IOException {
-        if (pcmBufBytes > 0 && headersWritten) {
-            long prevValid = totalValidSamples;
-            totalValidSamples += pcmBufBytes / (2 * channels);
-            encodeAndCommit((int) (totalValidSamples - prevValid), true);
+        try {
+        if (mode == 0) startMode(1);
+        if (mode == 1) {
+            if (pcmBufBytes % (2 * channels) != 0) throw new IOException("Incomplete PCM sample");
+            int remaining = pcmBufBytes / (2 * channels);
+            totalValidSamples += remaining;
+            Arrays.fill(pcmBuf, pcmBufBytes, pcmBuf.length, (byte) 0);
+            // Encode enough zero padding to drain the fresh encoder's lookahead.
+            if (remaining + encoder.getLookahead() > frameSize) {
+                encodeAndCommit(false);
+                Arrays.fill(pcmBuf, (byte) 0);
+            }
+            encodeAndCommit(true);
         } else if (hasLastPacket) {
             byte[] finalPage = buildOggPage(lastPacket, lastPacketLen, samplesToGranule(lastPacketSamples), pageSeq++, false, true);
             fileOut.write(finalPage);
             hasLastPacket = false;
         }
 
-        fileOut.close();
+        } finally {
+            fileOut.close();
+        }
     }
 
     public long getTotalPcmSamples() {
