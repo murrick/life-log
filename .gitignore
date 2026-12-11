@@ -31,3 +31,6 @@ proguard/
 
 # macOS
 .DS_Store
+
+# Pinned local L1 build inputs, provisioned from the qualified Probe
+/l1-runtime/

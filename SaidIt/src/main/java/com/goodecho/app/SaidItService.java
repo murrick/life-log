@@ -43,6 +43,7 @@ public class SaidItService extends Service {
     private AudioSourceProvider source;
     private AudioSourceProvider.Observation route;
     private final CaptureTimeline timeline = new CaptureTimeline();
+    private L1Worker l1;
     private final byte[] input = new byte[8192];
     private final byte[] packet = new byte[OpusRingBuffer.MAX_PACKET_BYTES];
     private static final long RETRY_MS = 1000;
@@ -89,6 +90,7 @@ public class SaidItService extends Service {
     public void onCreate() {
 
         liveService = this;
+        l1 = new L1Worker(getAssets(), timeline::poll);
         persistence = new PersistenceBoundary(getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE)
                 .getBoolean(PERSISTENCE_ALLOWED_KEY, true));
         removeCaptureNotification(this);
@@ -108,6 +110,7 @@ public class SaidItService extends Service {
     @Override
     public void onDestroy() {
         endSession(false);
+        l1.close();
         if (liveService == this) liveService = null;
         audioThread.quitSafely();
     }
@@ -161,6 +164,7 @@ public class SaidItService extends Service {
 
     private synchronized void endSession(boolean stop) {
         if (sessionId == null) return;
+        l1.stop(sessionId);
         sessionId = null;
         state = STATE_READY;
         pendingRecording = null;
@@ -168,6 +172,7 @@ public class SaidItService extends Service {
             captureStarted = false;
             audioHandler.removeCallbacks(audioReader);
             closeSource();
+            subscribePcm(false);
             timeline.finish(SystemClock.elapsedRealtimeNanos());
             opusRingBuffer.clear();
             finishWriter(null);
@@ -205,6 +210,7 @@ public class SaidItService extends Service {
 
     private void interruptSource(String reason) {
         timeline.interrupt(SystemClock.elapsedRealtimeNanos(), reason);
+        l1.captureGap(sessionId);
         closeSource();
         opusRingBuffer.clear();
         if (opusFileWriter != null)
@@ -528,6 +534,7 @@ public class SaidItService extends Service {
             route = after;
             position = timeline.accept(input, read, SystemClock.elapsedRealtimeNanos(),
                     after.deviceType, after.deviceId, persistence.canPersist(sourceGeneration));
+            l1.pcmReady(position);
         }
         try {
             encode(position, read);
@@ -559,6 +566,10 @@ public class SaidItService extends Service {
             }
         }
     }
+
+    L1Worker.Snapshot analysisStatus() { return l1.snapshot(); }
+
+    boolean analysisStorageAllowed() { return persistence.isAllowed(); }
 
     public interface StateCallback {
         public void state(boolean listeningEnabled, boolean recording, float memorized, float totalMemory, float recorded);
@@ -632,6 +643,13 @@ public class SaidItService extends Service {
             audioHandler.post(() -> {
                 if (!id.equals(sessionId) || captureStarted) return;
                 timeline.start(id, SystemClock.elapsedRealtimeNanos(), System.currentTimeMillis());
+                android.content.SharedPreferences prefs = getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE);
+                synchronized (SaidItService.this) {
+                    if (!id.equals(sessionId)) return;
+                    l1.start(id, prefs.getInt(L1Worker.PRE_ROLL_KEY, PersistenceGate.PRE_ROLL_SECONDS),
+                            prefs.getInt(L1Worker.HOLD_KEY, PersistenceGate.HOLD_SECONDS));
+                }
+                subscribePcm(true);
                 opusRingBuffer.allocate(getMemorySize());
                 opusRingBuffer.setPersistenceAllowed(persistence.isAllowed());
                 attempts = outputErrors = 0;
@@ -663,7 +681,10 @@ public class SaidItService extends Service {
     private void changePersistence(boolean allowed) {
         // AudioRecord may still contain unread PCM from the previous policy.
         // Destroy that queue before opening a source under the new policy.
-        if (source != null) timeline.interrupt(SystemClock.elapsedRealtimeNanos(), "PERSISTENCE_BOUNDARY");
+        if (source != null) {
+            timeline.interrupt(SystemClock.elapsedRealtimeNanos(), "PERSISTENCE_BOUNDARY");
+            l1.captureGap(sessionId);
+        }
         closeSource();
         opusRingBuffer.clear();
         finishWriter(new SaidItFragment.NotifyFileReceiver(this));

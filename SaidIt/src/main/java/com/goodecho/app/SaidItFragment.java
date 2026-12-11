@@ -81,6 +81,7 @@ public class SaidItFragment extends Fragment {
     private TextView rec_indicator;
     private TextView rec_time;
     private TextView memoryLimitNotice;
+    private TextView l1Status;
 
     @Override
     public void onStart() {
@@ -119,6 +120,7 @@ public class SaidItFragment extends Fragment {
             final View view = getView();
             if (view == null) return;
             if (echo == null) return;
+            renderAnalysis();
             echo.getState(serviceStateCallback);
         }
     };
@@ -145,6 +147,74 @@ public class SaidItFragment extends Fragment {
             echo = null;
         }
     };
+
+    private void renderAnalysis() {
+        L1Worker.Snapshot status = echo.analysisStatus();
+        int activity;
+        switch (status.state) {
+            case OFF: activity = R.string.l1_off; break;
+            case SPEECH: activity = R.string.l1_speech; break;
+            case NON_SPEECH: activity = R.string.l1_non_speech; break;
+            case CAPTURE_GAP: activity = R.string.l1_gap; break;
+            case DOWNSTREAM_LOSS: activity = R.string.l1_loss; break;
+            case ERROR: activity = R.string.l1_error; break;
+            default: activity = R.string.l1_unknown;
+        }
+        String text = getString(R.string.l1_status, getString(activity), status.gate.name(),
+                getString(echo.analysisStorageAllowed() ? R.string.capture_storage_allowed
+                        : R.string.capture_storage_denied),
+                status.candidates, status.closed, status.errors, status.losses);
+        if (status.transitions.length > 0)
+            text += "\n" + android.text.TextUtils.join("\n", status.transitions);
+        if (!text.contentEquals(l1Status.getText())) l1Status.setText(text);
+    }
+
+    private void configureGate() {
+        Activity activity = getActivity();
+        if (activity == null) return;
+        android.content.SharedPreferences prefs = activity.getSharedPreferences(SaidIt.PACKAGE_NAME, Context.MODE_PRIVATE);
+        LinearLayout form = new LinearLayout(activity);
+        form.setOrientation(LinearLayout.VERTICAL);
+        android.widget.EditText preRoll = gateField(activity, form, R.string.l1_preroll,
+                prefs.getInt(L1Worker.PRE_ROLL_KEY, PersistenceGate.PRE_ROLL_SECONDS));
+        android.widget.EditText hold = gateField(activity, form, R.string.l1_hold,
+                prefs.getInt(L1Worker.HOLD_KEY, PersistenceGate.HOLD_SECONDS));
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity)
+                .setTitle(R.string.l1_settings)
+                .setView(form)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null).create();
+        dialog.show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            int before = gateSeconds(preRoll);
+            int after = gateSeconds(hold);
+            if (before < 0 || after < 0) return;
+            prefs.edit().putInt(L1Worker.PRE_ROLL_KEY, before).putInt(L1Worker.HOLD_KEY, after).apply();
+            android.widget.Toast.makeText(activity, R.string.l1_next_session, android.widget.Toast.LENGTH_SHORT).show();
+            dialog.dismiss();
+        });
+    }
+
+    private static android.widget.EditText gateField(Activity activity, LinearLayout form, int label, int value) {
+        TextView title = new TextView(activity);
+        title.setText(label);
+        form.addView(title);
+        android.widget.EditText field = new android.widget.EditText(activity);
+        field.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        field.setText(Integer.toString(value));
+        field.setContentDescription(activity.getString(label));
+        form.addView(field);
+        return field;
+    }
+
+    private int gateSeconds(android.widget.EditText field) {
+        try {
+            int value = Integer.parseInt(field.getText().toString());
+            if (value >= 0 && value <= PersistenceGate.MAX_SECONDS) return value;
+        } catch (NumberFormatException ignored) { }
+        field.setError(getString(R.string.l1_range, PersistenceGate.MAX_SECONDS));
+        return -1;
+    }
 
     public int getStatusBarHeight() {
         int result = 0;
@@ -189,6 +259,8 @@ public class SaidItFragment extends Fragment {
         wheelTitle = (TextView) rootView.findViewById(R.id.wheel_title);
 
         listenButton = (Button) rootView.findViewById(R.id.listen_button);
+        l1Status = (TextView) rootView.findViewById(R.id.l1_status);
+        rootView.findViewById(R.id.l1_settings).setOnClickListener(v -> configureGate());
         if (listenButton != null) {
             listenButton.setOnClickListener(listenButtonClickListener);
         }

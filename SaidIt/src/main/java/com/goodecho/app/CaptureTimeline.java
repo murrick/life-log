@@ -135,6 +135,12 @@ final class CaptureTimeline {
         pending = new Block(position, Arrays.copyOf(pcm, bytes), lostFrames);
     }
 
+    synchronized Block poll(String id, long span) {
+        if (pending == null || !id.equals(pending.position.sessionId) || span != pending.position.spanId)
+            return null;
+        return poll();
+    }
+
     synchronized Block poll() {
         Block block = pending;
         pending = null;

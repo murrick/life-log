@@ -1,0 +1,15 @@
+<resources>
+    <string name="l1_off">L1 off</string>
+    <string name="l1_speech">Speech detected</string>
+    <string name="l1_non_speech">Confirmed non-speech</string>
+    <string name="l1_gap">Capture gap</string>
+    <string name="l1_loss">Downstream PCM loss</string>
+    <string name="l1_error">L1 error</string>
+    <string name="l1_unknown">Activity unknown</string>
+    <string name="l1_settings">L1 Gate settings</string>
+    <string name="l1_preroll">Pre-roll (seconds)</string>
+    <string name="l1_hold">Hold (seconds)</string>
+    <string name="l1_next_session">Applies from the next session</string>
+    <string name="l1_range">Enter 0–%1$d seconds</string>
+    <string name="l1_status">%1$s · Gate %2$s · Saving %3$s\nCandidates %4$d · Confirmed %5$d\nL1 errors %6$d · Lost PCM frames %7$d</string>
+</resources>

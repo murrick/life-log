@@ -1,0 +1,15 @@
+<resources>
+    <string name="l1_off">L1 выключен</string>
+    <string name="l1_speech">Обнаружена речь</string>
+    <string name="l1_non_speech">Подтверждённая неречь</string>
+    <string name="l1_gap">Разрыв захвата</string>
+    <string name="l1_loss">Потеря PCM у L1</string>
+    <string name="l1_error">Ошибка L1</string>
+    <string name="l1_unknown">Активность неизвестна</string>
+    <string name="l1_settings">Настройки Gate</string>
+    <string name="l1_preroll">Предыстория (секунды)</string>
+    <string name="l1_hold">Удержание (секунды)</string>
+    <string name="l1_next_session">Применится в следующей сессии</string>
+    <string name="l1_range">Введите от 0 до %1$d секунд</string>
+    <string name="l1_status">%1$s · Gate %2$s · Сохранение %3$s\nКандидаты %4$d · Подтверждено %5$d\nОшибки L1 %6$d · Потеря PCM %7$d отсч.</string>
+</resources>

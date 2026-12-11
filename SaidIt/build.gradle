@@ -2,8 +2,7 @@ buildscript {
     repositories {
         google()
         mavenCentral()
-        maven { url "https://repo.maven.apache.org/maven2" }
-    }
+        }
     dependencies {
         classpath 'com.android.tools.build:gradle:8.10.1'
     }
@@ -23,9 +22,12 @@ android {
         applicationId "org.lifelog.android"
         minSdk 30
         targetSdk 34
-        versionCode 16
-        versionName "2.0.0-b04-r01"
+        versionCode 17
+        versionName "2.0.0-b05"
+        ndk { abiFilters "arm64-v8a", "x86_64" }
     }
+
+    sourceSets.main.assets.srcDir rootProject.file("l1-runtime/assets")
 
     buildTypes {
         release {
@@ -46,7 +48,41 @@ android {
 
 }
 
+def l1Runtime = rootProject.file("l1-runtime")
+def l1Inputs = [
+    "kotlin-stdlib-2.1.0.jar": "d6f91b7b0f306cca299fec74fb7c34e4874d6f5ec5b925a0b4de21901e119c3f",
+    "sherpa.aar": "4c766e2e74c9d33d595338c21fe3b305c73ba45d47e96a235675c33142a2ec50",
+    "assets/silero_vad.onnx": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+]
+tasks.register("verifyL1Inputs") {
+    inputs.files(l1Inputs.keySet().collect { new File(l1Runtime, it) })
+    doLast {
+        l1Inputs.each { name, expected ->
+            def input = new File(l1Runtime, name)
+            if (!input.isFile()) throw new GradleException("Missing qualified L1 input: " + name)
+            def digest = java.security.MessageDigest.getInstance("SHA-256")
+            input.withInputStream { stream ->
+                byte[] buffer = new byte[65536]
+                for (int count = stream.read(buffer); count != -1; count = stream.read(buffer)) {
+                    digest.update(buffer, 0, count)
+                }
+            }
+            if (digest.digest().encodeHex().toString() != expected)
+                throw new GradleException("Unexpected SHA-256 for L1 input: " + name)
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn("verifyL1Inputs") }
+
+// Use one verified JVM stdlib for AndroidX and the offline Sherpa AAR.
+configurations.configureEach {
+    ["kotlin-stdlib", "kotlin-stdlib-common", "kotlin-stdlib-jdk7", "kotlin-stdlib-jdk8"].each { module ->
+        exclude group: "org.jetbrains.kotlin", module: module
+    }
+}
+
 dependencies {
+    implementation files(new File(l1Runtime, "sherpa.aar"), new File(l1Runtime, "kotlin-stdlib-2.1.0.jar"))
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'androidx.recyclerview:recyclerview:1.3.2'
     implementation 'io.github.jaredmdobson:concentus:1.0.2'
