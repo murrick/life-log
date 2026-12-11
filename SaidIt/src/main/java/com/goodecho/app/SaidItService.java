@@ -1,7 +1,5 @@
 package com.goodecho.app;
 
-import android.annotation.SuppressLint;
-import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -10,11 +8,7 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
-import android.media.AudioFormat;
-import android.media.AudioRecord;
-import android.media.MediaRecorder;
 import android.os.Binder;
-import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -45,12 +39,33 @@ public class SaidItService extends Service {
 
 
     File opusFile;
-    AudioRecord audioRecord; // used only in the audio thread
+    private AudioSourceProvider source;
+    private AudioSourceProvider.Observation route;
+    private final CaptureTimeline timeline = new CaptureTimeline();
+    private final byte[] input = new byte[8192];
+    private final byte[] packet = new byte[OpusRingBuffer.MAX_PACKET_BYTES];
+    private static final long RETRY_MS = 1000;
+    private static final int READ_MS = 40;
+    private static final String PERSISTENCE_ALLOWED_KEY = "capture_persistence_allowed";
+    private static final String START = "lifelog.START", STOP = "lifelog.STOP",
+            SUSPEND = "lifelog.SUSPEND", RESUME = "lifelog.RESUME", STORAGE = "lifelog.STORAGE";
+    private volatile String sessionId;
+    private volatile boolean suspended, persistenceAllowed = true;
+    private long openedAt, lastRead, attempts, lastStatusAt, outputErrors;
+
+    CaptureTimeline.Block pollPcm() { return timeline.poll(); }
+    void subscribePcm(boolean enabled) { timeline.subscribe(enabled); }
+
+    private boolean microphoneAllowed() {
+        return checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
     OpusFileWriter opusFileWriter; // used only in the audio thread
     final OpusRingBuffer opusRingBuffer = new OpusRingBuffer(); // used only in the audio thread
     OpusEncoder opusEncoder; // used only in the audio thread
     final byte[] pcmBuf = new byte[OpusRingBuffer.FRAME_SIZE * 2];
     int pcmBufBytes;
+    private CaptureTimeline.Position packetPosition;
 
     HandlerThread audioThread;
     Handler audioHandler; // used to post messages to audio thread
@@ -58,26 +73,21 @@ public class SaidItService extends Service {
     @Override
     public void onCreate() {
 
+        persistenceAllowed = getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE)
+                .getBoolean(PERSISTENCE_ALLOWED_KEY, true);
         SAMPLE_RATE = 48000;
         FILL_RATE = 2 * SAMPLE_RATE;
-
-        final SharedPreferences preferences = this.getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE);
 
         audioThread = new HandlerThread("audioThread", Thread.MAX_PRIORITY);
         audioThread.start();
         audioHandler = new Handler(audioThread.getLooper());
 
-        if(preferences.getBoolean(AUDIO_MEMORY_ENABLED_KEY, true)) {
-            innerStartListening();
-        }
-
     }
 
     @Override
     public void onDestroy() {
-        stopRecording(null, "");
-        innerStopListening();
-        stopForeground(true);
+        endSession(false);
+        audioThread.quitSafely();
     }
 
     @Override
@@ -104,100 +114,78 @@ public class SaidItService extends Service {
         innerStopListening();
     }
 
-    int state;
+    volatile int state;
 
     static final int STATE_READY = 0;
     static final int STATE_LISTENING = 1;
     static final int STATE_RECORDING = 2;
 
-    private void innerStartListening() {
-        switch(state) {
-            case STATE_READY:
-                break;
-            case STATE_LISTENING:
-            case STATE_RECORDING:
-                return;
-        }
+    private synchronized void innerStartListening() {
+        if (state != STATE_READY || !microphoneAllowed()) return;
+        String id = java.util.UUID.randomUUID().toString();
+        sessionId = id;
         state = STATE_LISTENING;
-
-        Log.d(TAG, "Queueing: START LISTENING");
-
-        startService(new Intent(this, this.getClass()));
-
-        long memorySize = getMemorySize();
-        final long available = getAvailableMemory();
-        if (memorySize > available) memorySize = available;
-        final long finalMemorySize = memorySize;
-
-        audioHandler.post(new Runnable() {
-            @SuppressLint("MissingPermission")
-            @Override
-            public void run() {
-                Log.d(TAG, "Executing: START LISTENING");
-                Log.d(TAG, "Audio: INITIALIZING AUDIO_RECORD");
-
-                try {
-                    opusEncoder = new OpusEncoder(SAMPLE_RATE, 1, OpusApplication.OPUS_APPLICATION_AUDIO);
-                } catch (OpusException e) {
-                    Log.e(TAG, "Audio: OPUS ENCODER INIT ERROR", e);
-                    state = STATE_READY;
-                    return;
-                }
-
-                audioRecord = new AudioRecord(
-                       MediaRecorder.AudioSource.MIC,
-                       SAMPLE_RATE,
-                       AudioFormat.CHANNEL_IN_MONO,
-                       AudioFormat.ENCODING_PCM_16BIT,
-                       AudioMemory.CHUNK_SIZE);
-
-                if(audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                    Log.e(TAG, "Audio: INITIALIZATION ERROR - releasing resources");
-                    audioRecord.release();
-                    audioRecord = null;
-                    state = STATE_READY;
-                    return;
-                }
-
-                Log.d(TAG, "Audio: STARTING AudioRecord");
-                opusRingBuffer.allocate(finalMemorySize);
-                pcmBufBytes = 0;
-
-                Log.d(TAG, "Audio: STARTING AudioRecord");
-                audioRecord.startRecording();
-                audioHandler.post(audioReader);
-            }
-        });
-
-
+        suspended = false;
+        try {
+            startForegroundService(new Intent(this, getClass()).setAction(START).putExtra("session", id));
+        } catch (RuntimeException error) {
+            sessionId = null;
+            state = STATE_READY;
+            Log.w(TAG, "Foreground start rejected", error);
+        }
     }
 
-    private void innerStopListening() {
-        switch(state) {
-            case STATE_READY:
-            case STATE_RECORDING:
-                return;
-            case STATE_LISTENING:
-                break;
-        }
+    private void innerStopListening() { endSession(true); }
+
+    private synchronized void endSession(boolean stop) {
+        if (sessionId == null) return;
+        sessionId = null;
         state = STATE_READY;
-        Log.d(TAG, "Queueing: STOP LISTENING");
-
-        stopForeground(true);
-        stopService(new Intent(this, this.getClass()));
-
-        audioHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                Log.d(TAG, "Executing: STOP LISTENING");
-                if(audioRecord != null)
-                    audioRecord.release();
-                audioRecord = null;
-                audioHandler.removeCallbacks(audioReader);
-                opusRingBuffer.clear();
-            }
+        pendingRecording = null;
+        audioHandler.post(() -> {
+            captureStarted = false;
+            audioHandler.removeCallbacks(audioReader);
+            closeSource();
+            timeline.finish(SystemClock.elapsedRealtimeNanos());
+            opusRingBuffer.clear();
+            finishWriter(null);
         });
+        stopForeground(true);
+        if (stop) stopSelf();
+    }
 
+    private void closeSource() {
+        if (source != null) {
+            try { source.close(); }
+            catch (RuntimeException error) { Log.w(TAG, "Microphone release", error); }
+            source = null;
+        }
+        route = null;
+        opusEncoder = null;
+        pcmBufBytes = 0;
+    }
+
+    private void interruptSource(String reason) {
+        timeline.interrupt(SystemClock.elapsedRealtimeNanos(), reason);
+        closeSource();
+        opusRingBuffer.clear();
+        if (opusFileWriter != null)
+            finishWriter(new SaidItFragment.NotifyFileReceiver(this));
+        refreshCaptureStatus(true);
+    }
+
+    private void finishWriter(RecordingReceiver receiver) {
+        if (opusFileWriter == null) return;
+        try {
+            opusFileWriter.close();
+            if (receiver != null)
+                reportFile(receiver, opusFile, opusFileWriter.getTotalPcmSamples() / (float) SAMPLE_RATE);
+        } catch (IOException error) {
+            Log.e(TAG, "Recording close", error);
+        } finally {
+            opusFileWriter = null;
+            if (state == STATE_RECORDING) state = STATE_LISTENING;
+        }
     }
 
     public void dumpRecording(final float memorySeconds, final RecordingReceiver recordingReceiver, String newFileName) {
@@ -207,12 +195,20 @@ public class SaidItService extends Service {
             @Override
             public void run() {
                 flushAudioRecord();
+                if (sessionId == null || !persistenceAllowed || suspended) {
+                    showToast(getString(R.string.capture_storage_blocked));
+                    return;
+                }
                 int prependFrames = (int)(memorySeconds * SAMPLE_RATE / OpusRingBuffer.FRAME_SIZE);
-                int framesAvailable = opusRingBuffer.getFrameCount();
+                int framesAvailable = opusRingBuffer.getPersistableFrameCount();
 
                 int skipFrames = Math.max(0, framesAvailable - prependFrames);
 
                 int useFrames = framesAvailable - skipFrames;
+                if (useFrames == 0) {
+                    showToast(getString(R.string.capture_no_history));
+                    return;
+                }
                 long millis  = System.currentTimeMillis() - 1000L * useFrames * OpusRingBuffer.FRAME_SIZE / SAMPLE_RATE;
                 final int flags = DateUtils.FORMAT_SHOW_TIME | DateUtils.FORMAT_SHOW_WEEKDAY | DateUtils.FORMAT_SHOW_DATE;
                 final String dateTime = DateUtils.formatDateTime(SaidItService.this, millis, flags);
@@ -256,7 +252,7 @@ public class SaidItService extends Service {
                         Log.e(TAG, "Error during writing history into " + file.getAbsolutePath(), e);
                     }
                     if (recordingReceiver != null) {
-                        recordingReceiver.fileReady(file, writer.getTotalPcmSamples() / (float) SAMPLE_RATE);
+                        reportFile(recordingReceiver, file, writer.getTotalPcmSamples() / (float) SAMPLE_RATE);
                     }
                 } catch (IOException e) {
                     showToast(getString(R.string.cant_create_file) + file.getAbsolutePath());
@@ -270,8 +266,13 @@ public class SaidItService extends Service {
         String state = Environment.getExternalStorageState();
         return Environment.MEDIA_MOUNTED.equals(state);
     }
+    private void reportFile(RecordingReceiver receiver, File file, float duration) {
+        new Handler(Looper.getMainLooper()).post(() -> receiver.fileReady(file, duration));
+    }
+
     private void showToast(String message) {
-        Toast.makeText(SaidItService.this, message, Toast.LENGTH_LONG).show();
+        new Handler(Looper.getMainLooper()).post(
+                () -> Toast.makeText(SaidItService.this, message, Toast.LENGTH_LONG).show());
     }
 
     public void startRecording(final float prependedMemorySeconds) {
@@ -284,67 +285,84 @@ public class SaidItService extends Service {
             case STATE_RECORDING:
                 return;
         }
+        String id = sessionId;
+        if (id == null) return;
         state = STATE_RECORDING;
+        pendingRecording = () -> {
+            if (id.equals(sessionId) && state == STATE_RECORDING) beginManualWriter(prependedMemorySeconds);
+        };
+        audioHandler.post(this::runPendingRecording);
+    }
 
-        audioHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                flushAudioRecord();
-                int prependFrames = (int)(prependedMemorySeconds * SAMPLE_RATE / OpusRingBuffer.FRAME_SIZE);
-                int framesAvailable = opusRingBuffer.getFrameCount();
+    private volatile Runnable pendingRecording;
+    private volatile boolean captureStarted;
 
-                int skipFrames = Math.max(0, framesAvailable - prependFrames);
+    private void runPendingRecording() {
+        if (!captureStarted || !timeline.isOpen()) return;
+        Runnable pending = pendingRecording;
+        pendingRecording = null;
+        if (pending != null) pending.run();
+    }
 
-                int useFrames = framesAvailable - skipFrames;
-                long millis  = System.currentTimeMillis() - 1000L * useFrames * OpusRingBuffer.FRAME_SIZE / SAMPLE_RATE;
-                final int flags = DateUtils.FORMAT_SHOW_TIME | DateUtils.FORMAT_SHOW_WEEKDAY | DateUtils.FORMAT_SHOW_DATE;
-                final String dateTime = DateUtils.formatDateTime(SaidItService.this, millis, flags);
-                String filename = "Echo - " + dateTime + ".opus";
+    private void beginManualWriter(final float prependedMemorySeconds) {
+        if (sessionId == null || !persistenceAllowed || suspended) {
+            showToast(getString(R.string.capture_storage_blocked));
+            if (state == STATE_RECORDING) state = STATE_LISTENING;
+            return;
+        }
+        int prependFrames = (int)(prependedMemorySeconds * SAMPLE_RATE / OpusRingBuffer.FRAME_SIZE);
+        int framesAvailable = opusRingBuffer.getPersistableFrameCount();
 
-                File storageDir;
-                if(isExternalStorageWritable()){
-                    storageDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "Echo");
-                }else{
-                    storageDir = new File(getFilesDir(), "Echo");
-                }
-                final String storagePath = storageDir.getAbsolutePath();
+        int skipFrames = Math.max(0, framesAvailable - prependFrames);
 
-                String path = storagePath + "/" + filename;
+        int useFrames = framesAvailable - skipFrames;
+        long millis  = System.currentTimeMillis() - 1000L * useFrames * OpusRingBuffer.FRAME_SIZE / SAMPLE_RATE;
+        final int flags = DateUtils.FORMAT_SHOW_TIME | DateUtils.FORMAT_SHOW_WEEKDAY | DateUtils.FORMAT_SHOW_DATE;
+        final String dateTime = DateUtils.formatDateTime(SaidItService.this, millis, flags);
+        String filename = "Echo - " + dateTime + ".opus";
 
-                opusFile = new File(path);
-                try {
-                    opusFile.createNewFile();
-                } catch (IOException e) {
-                    filename = filename.replace(':', '.');
-                    path = storagePath + "/" + filename;
-                    opusFile = new File(path);
-                }
-                try {
-                    opusFileWriter = new OpusFileWriter(opusFile, SAMPLE_RATE);
-                } catch (IOException e) {
-                    final String errorMessage = getString(R.string.cant_create_file) + path;
-                    Toast.makeText(SaidItService.this, errorMessage, Toast.LENGTH_LONG).show();
-                    Log.e(TAG, errorMessage, e);
-                    return;
-                }
+        File storageDir;
+        if(isExternalStorageWritable()){
+            storageDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "Echo");
+        }else{
+            storageDir = new File(getFilesDir(), "Echo");
+        }
+        final String storagePath = storageDir.getAbsolutePath();
 
-                if(skipFrames < framesAvailable) {
-                    try {
-                        opusRingBuffer.read(skipFrames, new OpusRingBuffer.FrameConsumer() {
-                            @Override
-                            public void consume(byte[] frame, int offset, int length) throws IOException {
-                                opusFileWriter.writeFrame(frame, offset, length);
-                            }
-                        });
-                    } catch (IOException e) {
-                        Toast.makeText(SaidItService.this, getString(R.string.error_during_writing_history_into) + path, Toast.LENGTH_LONG).show();
-                        Log.e(TAG, "Error during writing history into " + path, e);
-                        stopRecording(new SaidItFragment.NotifyFileReceiver(SaidItService.this), "");
+        String path = storagePath + "/" + filename;
+
+        opusFile = new File(path);
+        try {
+            opusFile.createNewFile();
+        } catch (IOException e) {
+            filename = filename.replace(':', '.');
+            path = storagePath + "/" + filename;
+            opusFile = new File(path);
+        }
+        try {
+            opusFileWriter = new OpusFileWriter(opusFile, SAMPLE_RATE);
+        } catch (IOException e) {
+            final String errorMessage = getString(R.string.cant_create_file) + path;
+            showToast(errorMessage);
+            Log.e(TAG, errorMessage, e);
+            state = STATE_LISTENING;
+            return;
+        }
+
+        if(skipFrames < framesAvailable) {
+            try {
+                opusRingBuffer.read(skipFrames, new OpusRingBuffer.FrameConsumer() {
+                    @Override
+                    public void consume(byte[] frame, int offset, int length) throws IOException {
+                        opusFileWriter.writeFrame(frame, offset, length);
                     }
-                }
+                });
+            } catch (IOException e) {
+                showToast(getString(R.string.error_during_writing_history_into) + path);
+                Log.e(TAG, "Error during writing history into " + path, e);
+                stopRecording(new SaidItFragment.NotifyFileReceiver(SaidItService.this), "");
             }
-        });
-
+        }
     }
 
     public long getMemorySize() {
@@ -391,28 +409,12 @@ public class SaidItService extends Service {
         }
         state = STATE_LISTENING;
 
-        audioHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                flushAudioRecord();
-                try {
-                    opusFileWriter.close();
-                } catch (IOException e) {
-                    Log.e(TAG, "CLOSING ERROR", e);
-                }
-                if(recordingReceiver != null) {
-                    recordingReceiver.fileReady(opusFile, opusFileWriter.getTotalPcmSamples() / (float) SAMPLE_RATE);
-                }
-                opusFileWriter = null;
-            }
+        audioHandler.post(() -> {
+            flushAudioRecord();
+            finishWriter(recordingReceiver);
         });
-
-        final SharedPreferences preferences = this.getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE);
-        if(!preferences.getBoolean(AUDIO_MEMORY_ENABLED_KEY, true)) {
-            innerStopListening();
-        }
-
-        stopForeground(true);
+        if (!getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE)
+                .getBoolean(AUDIO_MEMORY_ENABLED_KEY, true)) innerStopListening();
     }
 
     private void flushAudioRecord() {
@@ -423,76 +425,113 @@ public class SaidItService extends Service {
     }
 
     final Runnable audioReader = new Runnable() {
-        @Override
-        public void run() {
+        @Override public void run() {
+            if (sessionId == null || !captureStarted || suspended) return;
+            if (!microphoneAllowed()) {
+                interruptSource("PERMISSION_REVOKED");
+                endSession(true);
+                return;
+            }
+            int delay = READ_MS;
             try {
-                if (audioRecord == null) return;
-                byte[] chunk = new byte[AudioMemory.CHUNK_SIZE];
-                final int read = audioRecord.read(chunk, 0, chunk.length, AudioRecord.READ_NON_BLOCKING);
-                if (read == AudioRecord.ERROR_BAD_VALUE) {
-                    Log.e(TAG, "AUDIO RECORD ERROR - BAD VALUE");
-                } else if (read == AudioRecord.ERROR_INVALID_OPERATION) {
-                    Log.e(TAG, "AUDIO RECORD ERROR - INVALID OPERATION");
-                } else if (read == AudioRecord.ERROR) {
-                    Log.e(TAG, "AUDIO RECORD ERROR - UNKNOWN ERROR");
-                } else if (read > 0) {
-                    int off = 0;
-                    int remaining = read;
-                    while (remaining > 0) {
-                        int copy = Math.min(remaining, pcmBuf.length - pcmBufBytes);
-                        System.arraycopy(chunk, off, pcmBuf, pcmBufBytes, copy);
-                        pcmBufBytes += copy;
-                        off += copy;
-                        remaining -= copy;
-
-                        if (pcmBufBytes == pcmBuf.length) {
-                            byte[] packet = new byte[4096];
-                            int encoded = opusEncoder.encode(pcmBuf, 0, OpusRingBuffer.FRAME_SIZE, packet, 0, packet.length);
-                            pcmBufBytes = 0;
-
-                            byte[] frame = new byte[encoded];
-                            System.arraycopy(packet, 0, frame, 0, encoded);
-                            opusRingBuffer.store(frame);
-
-                            if (opusFileWriter != null) {
-                                opusFileWriter.writeFrame(frame, 0, encoded);
-                            }
-                        }
-                    }
+                readSource();
+                runPendingRecording();
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Capture epoch interrupted", error);
+                interruptSource("SOURCE_ERROR");
+            } finally {
+                if (source == null) delay = (int) RETRY_MS;
+                if (sessionId != null && !suspended) {
+                    audioHandler.removeCallbacks(this);
+                    audioHandler.postDelayed(this, delay);
                 }
-
-                // Reschedule
-                float bufferSizeInSeconds = audioRecord.getBufferSizeInFrames() / (float)SAMPLE_RATE;
-                float delaySeconds = bufferSizeInSeconds - 1;
-                delaySeconds = Math.max(delaySeconds, bufferSizeInSeconds * 0.5f);
-                delaySeconds = Math.min(delaySeconds, bufferSizeInSeconds * 0.9f);
-                audioHandler.postDelayed(audioReader, (long)(delaySeconds * 1000));
-            } catch (IOException e) {
-                final String errorMessage = getString(R.string.error_during_recording_into) + (opusFile != null ? opusFile.getName() : "?");
-                Toast.makeText(SaidItService.this, errorMessage, Toast.LENGTH_LONG).show();
-                Log.e(TAG, errorMessage, e);
-                stopRecording(new SaidItFragment.NotifyFileReceiver(SaidItService.this), "");
-            } catch (OpusException e) {
-                Log.e(TAG, "OPUS ENCODE ERROR", e);
-            } catch (Exception e) {
-                Log.e(TAG, "AUDIO READER ERROR", e);
+                refreshCaptureStatus(false);
             }
         }
     };
+
+    private void readSource() {
+        long now = SystemClock.elapsedRealtime();
+        if (source == null) {
+            if (now - openedAt < RETRY_MS) return;
+            openedAt = lastRead = now;
+            attempts++;
+            source = new InternalMicProvider(AudioMemory.CHUNK_SIZE);
+        }
+        AudioSourceProvider.Observation before = source.observe();
+        if (before.status != AudioSourceProvider.Status.READY) {
+            if (timeline.isOpen() || before.status != AudioSourceProvider.Status.UNAVAILABLE
+                    || now - openedAt >= RETRY_MS) interruptSource(before.status.name());
+            return;
+        }
+        int read = source.read(input);
+        AudioSourceProvider.Observation after = source.observe();
+        if (after.status != AudioSourceProvider.Status.READY || !before.matches(after)
+                || (route != null && !route.matches(after))) {
+            interruptSource(after.status == AudioSourceProvider.Status.READY
+                    ? "ROUTE_CHANGED" : after.status.name());
+            return;
+        }
+        if (read < 0 || (read & 1) != 0 || source.overrunFrames() > 0) {
+            interruptSource(read < 0 ? "READ_" + read : "INPUT_DISCONTINUITY");
+            return;
+        }
+        if (read == 0) {
+            if (now - lastRead >= 2 * RETRY_MS) interruptSource("READ_TIMEOUT");
+            return;
+        }
+        // Discard initial buffered PCM before accepting an epoch.
+        if (now - openedAt < 250) return;
+        CaptureTimeline.Position position;
+        synchronized (this) {
+            if (!microphoneAllowed() || sessionId == null) return;
+            lastRead = now;
+            route = after;
+            position = timeline.accept(input, read, SystemClock.elapsedRealtimeNanos(),
+                    after.deviceType, after.deviceId, persistenceAllowed);
+        }
+        try {
+            encode(position, read);
+        } catch (OpusException | IOException error) {
+            outputErrors++;
+            pcmBufBytes = 0;
+            opusEncoder = null;
+            opusRingBuffer.clear();
+            finishWriter(new SaidItFragment.NotifyFileReceiver(this));
+            Log.w(TAG, "Opus output interrupted", error);
+        }
+    }
+
+    private void encode(CaptureTimeline.Position position, int read) throws OpusException, IOException {
+        if (opusEncoder == null)
+            opusEncoder = new OpusEncoder(SAMPLE_RATE, 1, OpusApplication.OPUS_APPLICATION_AUDIO);
+        for (int offset = 0; offset < read;) {
+            if (pcmBufBytes == 0) packetPosition = position.advance(offset / 2);
+            int copy = Math.min(read - offset, pcmBuf.length - pcmBufBytes);
+            System.arraycopy(input, offset, pcmBuf, pcmBufBytes, copy);
+            offset += copy;
+            pcmBufBytes += copy;
+            if (pcmBufBytes == pcmBuf.length) {
+                int size = opusEncoder.encode(pcmBuf, 0, OpusRingBuffer.FRAME_SIZE, packet, 0, packet.length);
+                pcmBufBytes = 0;
+                opusRingBuffer.store(java.util.Arrays.copyOf(packet, size), packetPosition);
+                if (persistenceAllowed && opusFileWriter != null)
+                    opusFileWriter.writeFrame(packet, 0, size);
+            }
+        }
+    }
 
     public interface StateCallback {
         public void state(boolean listeningEnabled, boolean recording, float memorized, float totalMemory, float recorded);
     }
 
     public void getState(final StateCallback stateCallback) {
-        final SharedPreferences preferences = this.getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE);
-        final boolean listeningEnabled = preferences.getBoolean(AUDIO_MEMORY_ENABLED_KEY, true);
+        final boolean listeningEnabled = sessionId != null;
         final boolean recording = (state == STATE_RECORDING);
         final Handler sourceHandler = new Handler();
         audioHandler.post(new Runnable() {
             @Override
             public void run() {
-                flushAudioRecord();
                 int frameCount = opusRingBuffer.getFrameCount();
                 float frameSeconds = (float) frameCount * OpusRingBuffer.FRAME_SIZE / SAMPLE_RATE;
 
@@ -520,7 +559,7 @@ public class SaidItService extends Service {
     public float getMemorizedSeconds() {
         long mem = getMemorySize();
         int maxFrames = (int) (mem / (OpusRingBuffer.AVG_FRAME_BUDGET));
-        return maxFrames * (float) OpusRingBuffer.FRAME_SIZE / SAMPLE_RATE;
+        return Math.min(maxFrames, OpusRingBuffer.MAX_FRAMES) * (float) OpusRingBuffer.FRAME_SIZE / SAMPLE_RATE;
     }
 
     class BackgroundRecorderBinder extends Binder {
@@ -531,22 +570,70 @@ public class SaidItService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startForeground(FOREGROUND_NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-        return START_STICKY;
+        String id = sessionId;
+        if (id == null || intent == null || !id.equals(intent.getStringExtra("session"))) {
+            if (id == null) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        String action = intent.getAction();
+        if (START.equals(action)) {
+            try {
+                startForeground(FOREGROUND_NOTIFICATION_ID, buildNotification(),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Microphone foreground service denied", error);
+                endSession(true);
+                return START_NOT_STICKY;
+            }
+            audioHandler.post(() -> {
+                if (!id.equals(sessionId) || captureStarted) return;
+                timeline.start(id, SystemClock.elapsedRealtimeNanos(), System.currentTimeMillis());
+                opusRingBuffer.allocate(getMemorySize());
+                opusRingBuffer.setPersistenceAllowed(persistenceAllowed);
+                attempts = outputErrors = 0;
+                openedAt = -RETRY_MS;
+                captureStarted = true;
+                audioReader.run();
+            });
+        } else if (STOP.equals(action)) {
+            endSession(true);
+        } else {
+            audioHandler.post(() -> {
+                if (!id.equals(sessionId)) return;
+                if (SUSPEND.equals(action) && !suspended) {
+                    suspended = true;
+                    audioHandler.removeCallbacks(audioReader);
+                    interruptSource("USER_SUSPEND");
+                } else if (RESUME.equals(action) && suspended && microphoneAllowed()) {
+                    suspended = false;
+                    audioReader.run();
+                } else if (STORAGE.equals(action)) {
+                    persistenceAllowed = !persistenceAllowed;
+                    getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE).edit()
+                            .putBoolean(PERSISTENCE_ALLOWED_KEY, persistenceAllowed).apply();
+                    pcmBufBytes = 0;
+                    opusEncoder = null;
+                    opusRingBuffer.setPersistenceAllowed(persistenceAllowed);
+                    if (!persistenceAllowed) finishWriter(new SaidItFragment.NotifyFileReceiver(this));
+                }
+                refreshCaptureStatus(true);
+            });
+        }
+        return START_NOT_STICKY;
     }
 
-    // Workaround for bug where recent app removal caused service to stop
-    @Override
-    public void onTaskRemoved(Intent rootIntent) {
-        Intent restartServiceIntent = new Intent(getApplicationContext(), this.getClass());
-        restartServiceIntent.setPackage(getPackageName());
+    private synchronized void refreshCaptureStatus(boolean force) {
+        long now = SystemClock.elapsedRealtime();
+        if (sessionId == null || (!force && now - lastStatusAt < 1000)) return;
+        lastStatusAt = now;
+        getSystemService(NotificationManager.class).notify(FOREGROUND_NOTIFICATION_ID, buildNotification());
+    }
 
-        PendingIntent restartServicePendingIntent = PendingIntent.getService(this, 1, restartServiceIntent, PendingIntent.FLAG_ONE_SHOT| PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        AlarmManager alarmService = (AlarmManager) getSystemService(ALARM_SERVICE);
-        alarmService.set(
-                AlarmManager.ELAPSED_REALTIME,
-                SystemClock.elapsedRealtime() + 1000,
-                restartServicePendingIntent);
+    private PendingIntent captureAction(String action, int request) {
+        return PendingIntent.getService(this, request, new Intent(this, getClass())
+                .setAction(action).setData(android.net.Uri.parse("lifelog://capture/" + sessionId))
+                .putExtra("session", sessionId),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
     private Notification buildNotification() {
@@ -572,6 +659,16 @@ public class SaidItService extends Service {
         NotificationManager notificationManager = getSystemService(NotificationManager.class);
         notificationManager.createNotificationChannel(channel);
 
+        String sourceState = getString(suspended ? R.string.capture_suspended
+                : timeline.isOpen() ? R.string.capture_active : R.string.capture_waiting);
+        notificationBuilder.setContentText(getString(R.string.capture_status, sourceState,
+                opusRingBuffer.getFrameCount() / 50, timeline.gaps, attempts,
+                timeline.acceptedFrames / 48000, outputErrors))
+                .addAction(0, getString(suspended ? R.string.capture_resume : R.string.capture_suspend),
+                        captureAction(suspended ? RESUME : SUSPEND, 2))
+                .addAction(0, getString(persistenceAllowed ? R.string.capture_deny_save : R.string.capture_allow_save),
+                        captureAction(STORAGE, 3))
+                .addAction(0, getString(R.string.capture_stop), captureAction(STOP, 4));
         return notificationBuilder.build();
     }
 

@@ -7,7 +7,7 @@ jar = os.environ['CONCENTUS_JAR']
 with tempfile.TemporaryDirectory() as d:
     d = pathlib.Path(d)
     src = root / 'SaidIt/src/main/java/com/goodecho/app'
-    subprocess.run([str(java/'javac'), '-cp', jar, '-d', str(d), str(src/'OpusFileWriter.java'), str(src/'OpusRingBuffer.java'), str(root/'tests/ogg/RealFixture.java')], check=True)
+    subprocess.run([str(java/'javac'), '-cp', jar, '-d', str(d), str(src/'OpusFileWriter.java'), str(src/'OpusRingBuffer.java'), str(src/'CaptureTimeline.java'), str(root/'tests/ogg/RealFixture.java')], check=True)
     subprocess.run([str(java/'java'), '-cp', str(d)+os.pathsep+jar, 'com.goodecho.app.RealFixture', str(d)], check=True)
     for name, count, start, delay in [('pcm0',0,0,0), ('pcm960',960,0,0), ('pcm1440',1440,0,0), ('pcm1800',1800,0,0), ('pcm1920',1920,0,0), ('fresh',48000,0,312), ('cut',48000,19200,312)]:
         raw = d/(name+'.raw')

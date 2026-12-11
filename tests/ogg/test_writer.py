@@ -10,7 +10,8 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = pathlib.Path(tmp)
     sources = list((root / 'tests/ogg/stubs').rglob('*.java'))
     sources += [root / 'SaidIt/src/main/java/com/goodecho/app/OpusFileWriter.java',
-                root / 'SaidIt/src/main/java/com/goodecho/app/OpusRingBuffer.java']
+                root / 'SaidIt/src/main/java/com/goodecho/app/OpusRingBuffer.java',
+                root / 'SaidIt/src/main/java/com/goodecho/app/CaptureTimeline.java']
     subprocess.run(['javac', '-d', str(tmp), *map(str, sources)], check=True)
     ogg = tmp / 'silence.opus'
     subprocess.run(['java', '-cp', str(tmp), 'com.goodecho.app.Fixture', str(ogg)], check=True)

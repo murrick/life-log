@@ -1,0 +1,13 @@
+<resources>
+    <string name="capture_storage_blocked">Saving is blocked</string>
+    <string name="capture_suspended">Suspended</string>
+    <string name="capture_active">Microphone active</string>
+    <string name="capture_waiting">Waiting for microphone</string>
+    <string name="capture_resume">Resume</string>
+    <string name="capture_suspend">Suspend</string>
+    <string name="capture_deny_save">Block saving</string>
+    <string name="capture_allow_save">Allow saving</string>
+    <string name="capture_stop">Stop</string>
+    <string name="capture_status">%1$s · buffer %2$d s · gaps %3$d · attempts %4$d · captured %5$d s · output errors %6$d</string>
+    <string name="capture_no_history">No eligible audio in the buffer</string>
+</resources>
