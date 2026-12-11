@@ -144,4 +144,9 @@ public class SaidItActivity extends Activity {
                 .setCancelable(false)
                 .show();
     }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        SaidItService.reconcileCaptureNotification(this);
+    }
 }

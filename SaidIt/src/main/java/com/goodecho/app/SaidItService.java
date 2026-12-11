@@ -18,6 +18,7 @@ import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
 import android.text.format.DateUtils;
 import android.util.Log;
+import android.widget.RemoteViews;
 import android.widget.Toast;
 
 import java.io.File;
@@ -50,7 +51,21 @@ public class SaidItService extends Service {
     private static final String START = "lifelog.START", STOP = "lifelog.STOP",
             SUSPEND = "lifelog.SUSPEND", RESUME = "lifelog.RESUME", STORAGE = "lifelog.STORAGE";
     private volatile String sessionId;
-    private volatile boolean suspended, persistenceAllowed = true;
+    private volatile boolean suspended;
+    private PersistenceBoundary persistence;
+    private long sourceGeneration;
+    private static volatile SaidItService liveService;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable permissionCheck = new Runnable() {
+        @Override public void run() {
+            if (sessionId == null) return;
+            if (!microphoneAllowed()) {
+                endSession(true);
+                return;
+            }
+            mainHandler.postDelayed(this, 1000);
+        }
+    };
     private long openedAt, lastRead, attempts, lastStatusAt, outputErrors;
 
     CaptureTimeline.Block pollPcm() { return timeline.poll(); }
@@ -73,8 +88,14 @@ public class SaidItService extends Service {
     @Override
     public void onCreate() {
 
-        persistenceAllowed = getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE)
-                .getBoolean(PERSISTENCE_ALLOWED_KEY, true);
+        liveService = this;
+        persistence = new PersistenceBoundary(getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE)
+                .getBoolean(PERSISTENCE_ALLOWED_KEY, true));
+        removeCaptureNotification(this);
+        getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel(YOUR_NOTIFICATION_CHANNEL_ID,
+                        getString(R.string.recording_channel, getString(R.string.app_name)),
+                        NotificationManager.IMPORTANCE_DEFAULT));
         SAMPLE_RATE = 48000;
         FILL_RATE = 2 * SAMPLE_RATE;
 
@@ -87,6 +108,7 @@ public class SaidItService extends Service {
     @Override
     public void onDestroy() {
         endSession(false);
+        if (liveService == this) liveService = null;
         audioThread.quitSafely();
     }
 
@@ -150,8 +172,24 @@ public class SaidItService extends Service {
             opusRingBuffer.clear();
             finishWriter(null);
         });
-        stopForeground(true);
+        mainHandler.removeCallbacks(permissionCheck);
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        removeCaptureNotification(this);
         if (stop) stopSelf();
+    }
+
+    private static void removeCaptureNotification(android.content.Context context) {
+        context.getSystemService(NotificationManager.class).cancel(FOREGROUND_NOTIFICATION_ID);
+    }
+
+    /** Called when the UI returns, including after Android has killed the capture process. */
+    static void reconcileCaptureNotification(android.content.Context context) {
+        SaidItService service = liveService;
+        if (service != null && service.sessionId != null) {
+            if (!service.microphoneAllowed()) service.endSession(true);
+        } else {
+            removeCaptureNotification(context);
+        }
     }
 
     private void closeSource() {
@@ -195,7 +233,7 @@ public class SaidItService extends Service {
             @Override
             public void run() {
                 flushAudioRecord();
-                if (sessionId == null || !persistenceAllowed || suspended) {
+                if (sessionId == null || !persistence.isAllowed() || suspended) {
                     showToast(getString(R.string.capture_storage_blocked));
                     return;
                 }
@@ -305,7 +343,7 @@ public class SaidItService extends Service {
     }
 
     private void beginManualWriter(final float prependedMemorySeconds) {
-        if (sessionId == null || !persistenceAllowed || suspended) {
+        if (sessionId == null || !persistence.isAllowed() || suspended) {
             showToast(getString(R.string.capture_storage_blocked));
             if (state == STATE_RECORDING) state = STATE_LISTENING;
             return;
@@ -457,6 +495,7 @@ public class SaidItService extends Service {
             openedAt = lastRead = now;
             attempts++;
             source = new InternalMicProvider(AudioMemory.CHUNK_SIZE);
+            sourceGeneration = persistence.generation();
         }
         AudioSourceProvider.Observation before = source.observe();
         if (before.status != AudioSourceProvider.Status.READY) {
@@ -488,7 +527,7 @@ public class SaidItService extends Service {
             lastRead = now;
             route = after;
             position = timeline.accept(input, read, SystemClock.elapsedRealtimeNanos(),
-                    after.deviceType, after.deviceId, persistenceAllowed);
+                    after.deviceType, after.deviceId, persistence.canPersist(sourceGeneration));
         }
         try {
             encode(position, read);
@@ -515,7 +554,7 @@ public class SaidItService extends Service {
                 int size = opusEncoder.encode(pcmBuf, 0, OpusRingBuffer.FRAME_SIZE, packet, 0, packet.length);
                 pcmBufBytes = 0;
                 opusRingBuffer.store(java.util.Arrays.copyOf(packet, size), packetPosition);
-                if (persistenceAllowed && opusFileWriter != null)
+                if (packetPosition.persistenceAllowed && opusFileWriter != null)
                     opusFileWriter.writeFrame(packet, 0, size);
             }
         }
@@ -572,7 +611,10 @@ public class SaidItService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String id = sessionId;
         if (id == null || intent == null || !id.equals(intent.getStringExtra("session"))) {
-            if (id == null) stopSelf(startId);
+            if (id == null) {
+                removeCaptureNotification(this);
+                stopSelf(startId);
+            }
             return START_NOT_STICKY;
         }
         String action = intent.getAction();
@@ -585,11 +627,13 @@ public class SaidItService extends Service {
                 endSession(true);
                 return START_NOT_STICKY;
             }
+            mainHandler.removeCallbacks(permissionCheck);
+            mainHandler.post(permissionCheck);
             audioHandler.post(() -> {
                 if (!id.equals(sessionId) || captureStarted) return;
                 timeline.start(id, SystemClock.elapsedRealtimeNanos(), System.currentTimeMillis());
                 opusRingBuffer.allocate(getMemorySize());
-                opusRingBuffer.setPersistenceAllowed(persistenceAllowed);
+                opusRingBuffer.setPersistenceAllowed(persistence.isAllowed());
                 attempts = outputErrors = 0;
                 openedAt = -RETRY_MS;
                 captureStarted = true;
@@ -608,13 +652,7 @@ public class SaidItService extends Service {
                     suspended = false;
                     audioReader.run();
                 } else if (STORAGE.equals(action)) {
-                    persistenceAllowed = !persistenceAllowed;
-                    getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE).edit()
-                            .putBoolean(PERSISTENCE_ALLOWED_KEY, persistenceAllowed).apply();
-                    pcmBufBytes = 0;
-                    opusEncoder = null;
-                    opusRingBuffer.setPersistenceAllowed(persistenceAllowed);
-                    if (!persistenceAllowed) finishWriter(new SaidItFragment.NotifyFileReceiver(this));
+                    changePersistence(!persistence.isAllowed());
                 }
                 refreshCaptureStatus(true);
             });
@@ -622,11 +660,41 @@ public class SaidItService extends Service {
         return START_NOT_STICKY;
     }
 
+    private void changePersistence(boolean allowed) {
+        // AudioRecord may still contain unread PCM from the previous policy.
+        // Destroy that queue before opening a source under the new policy.
+        if (source != null) timeline.interrupt(SystemClock.elapsedRealtimeNanos(), "PERSISTENCE_BOUNDARY");
+        closeSource();
+        opusRingBuffer.clear();
+        finishWriter(new SaidItFragment.NotifyFileReceiver(this));
+        persistence.change(allowed);
+        opusRingBuffer.setPersistenceAllowed(allowed);
+        getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE).edit()
+                .putBoolean(PERSISTENCE_ALLOWED_KEY, allowed).apply();
+    }
+
     private synchronized void refreshCaptureStatus(boolean force) {
         long now = SystemClock.elapsedRealtime();
-        if (sessionId == null || (!force && now - lastStatusAt < 1000)) return;
+        String id = sessionId;
+        if (id == null || (!force && now - lastStatusAt < 1000)) return;
         lastStatusAt = now;
-        getSystemService(NotificationManager.class).notify(FOREGROUND_NOTIFICATION_ID, buildNotification());
+        Notification update = buildNotification();
+        mainHandler.post(() -> publishForegroundStatus(id, update));
+    }
+
+    private synchronized void publishForegroundStatus(String id, Notification update) {
+        if (!id.equals(sessionId)) return;
+        if (!microphoneAllowed()) {
+            endSession(true);
+            return;
+        }
+        try {
+            // Keep every update owned by the foreground service.
+            startForeground(FOREGROUND_NOTIFICATION_ID, update, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Microphone foreground update denied", error);
+            endSession(true);
+        }
     }
 
     private PendingIntent captureAction(String action, int request) {
@@ -640,36 +708,41 @@ public class SaidItService extends Service {
         Intent intent = new Intent(this, SaidItActivity.class);
         PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
 
-        String appName = getString(R.string.app_name);
-        String title = getString(R.string.recording, appName);
-        NotificationCompat.Builder notificationBuilder = new NotificationCompat.Builder(this, YOUR_NOTIFICATION_CHANNEL_ID)
-                .setContentTitle(title)
-                .setSmallIcon(R.drawable.ic_stat_notify_recording)
-                .setTicker(title)
-                .setContentIntent(pendingIntent)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .setOngoing(true); // Ensure notification is ongoing
-
-        // Create the notification channel
-        NotificationChannel channel = new NotificationChannel(
-                YOUR_NOTIFICATION_CHANNEL_ID,
-                getString(R.string.recording_channel, appName),
-                NotificationManager.IMPORTANCE_DEFAULT
-        );
-        NotificationManager notificationManager = getSystemService(NotificationManager.class);
-        notificationManager.createNotificationChannel(channel);
-
         String sourceState = getString(suspended ? R.string.capture_suspended
                 : timeline.isOpen() ? R.string.capture_active : R.string.capture_waiting);
-        notificationBuilder.setContentText(getString(R.string.capture_status, sourceState,
-                opusRingBuffer.getFrameCount() / 50, timeline.gaps, attempts,
-                timeline.acceptedFrames / 48000, outputErrors))
+        String title = getString(R.string.capture_title, getString(R.string.app_name), sourceState);
+        String storage = getString(persistence.isAllowed() ? R.string.capture_storage_allowed
+                : R.string.capture_storage_denied);
+        String buffer = getString(R.string.capture_buffer_value,
+                opusRingBuffer.getFrameCount() / 50, (int) getMemorizedSeconds());
+        long seconds = timeline.acceptedFrames / 48000;
+        String elapsed = String.format(java.util.Locale.getDefault(), "%02d:%02d:%02d",
+                seconds / 3600, seconds / 60 % 60, seconds % 60);
+        RemoteViews details = new RemoteViews(getPackageName(), R.layout.capture_notification);
+        details.setTextViewText(R.id.capture_metric_source, sourceState);
+        details.setTextViewText(R.id.capture_metric_storage, storage);
+        details.setTextViewText(R.id.capture_metric_buffer, buffer);
+        details.setTextViewText(R.id.capture_metric_elapsed, elapsed);
+        details.setTextViewText(R.id.capture_metric_gaps, Long.toString(timeline.gaps));
+        details.setTextViewText(R.id.capture_metric_attempts, Long.toString(attempts));
+        details.setTextViewText(R.id.capture_metric_errors, Long.toString(outputErrors));
+
+        return new NotificationCompat.Builder(this, YOUR_NOTIFICATION_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(getString(R.string.capture_summary, storage, buffer))
+                .setSmallIcon(R.drawable.ic_stat_notify_recording)
+                .setContentIntent(pendingIntent)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(true)
+                .setWhen(System.currentTimeMillis())
+                .setOngoing(true)
+                .setStyle(new NotificationCompat.DecoratedCustomViewStyle())
+                .setCustomBigContentView(details)
                 .addAction(0, getString(suspended ? R.string.capture_resume : R.string.capture_suspend),
                         captureAction(suspended ? RESUME : SUSPEND, 2))
-                .addAction(0, getString(persistenceAllowed ? R.string.capture_deny_save : R.string.capture_allow_save),
+                .addAction(0, getString(persistence.isAllowed() ? R.string.capture_deny_save : R.string.capture_allow_save),
                         captureAction(STORAGE, 3))
-                .addAction(0, getString(R.string.capture_stop), captureAction(STOP, 4));
-        return notificationBuilder.build();
+                .addAction(0, getString(R.string.capture_stop), captureAction(STOP, 4))
+                .build();
     }
-
 }

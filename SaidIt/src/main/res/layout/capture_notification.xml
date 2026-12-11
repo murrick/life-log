@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingStart="4dp"
+    android:paddingEnd="4dp">
+
+    <LinearLayout style="@style/CaptureMetricRow">
+        <TextView
+            style="@style/CaptureMetricCell"
+            android:text="@string/capture_label_source" />
+        <TextView
+            android:id="@+id/capture_metric_source"
+            style="@style/CaptureMetricCell" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/CaptureMetricRow">
+        <TextView
+            style="@style/CaptureMetricCell"
+            android:text="@string/capture_label_storage" />
+        <TextView
+            android:id="@+id/capture_metric_storage"
+            style="@style/CaptureMetricCell" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/CaptureMetricRow">
+        <TextView
+            style="@style/CaptureMetricCell"
+            android:text="@string/capture_label_buffer" />
+        <TextView
+            android:id="@+id/capture_metric_buffer"
+            style="@style/CaptureMetricCell" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/CaptureMetricRow">
+        <TextView
+            style="@style/CaptureMetricCell"
+            android:text="@string/capture_label_elapsed" />
+        <TextView
+            android:id="@+id/capture_metric_elapsed"
+            style="@style/CaptureMetricCell" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/CaptureMetricRow">
+        <TextView
+            style="@style/CaptureMetricCell"
+            android:text="@string/capture_label_gaps" />
+        <TextView
+            android:id="@+id/capture_metric_gaps"
+            style="@style/CaptureMetricCell" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/CaptureMetricRow">
+        <TextView
+            style="@style/CaptureMetricCell"
+            android:text="@string/capture_label_attempts" />
+        <TextView
+            android:id="@+id/capture_metric_attempts"
+            style="@style/CaptureMetricCell" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/CaptureMetricRow">
+        <TextView
+            style="@style/CaptureMetricCell"
+            android:text="@string/capture_label_errors" />
+        <TextView
+            android:id="@+id/capture_metric_errors"
+            style="@style/CaptureMetricCell" />
+    </LinearLayout>
+</LinearLayout>

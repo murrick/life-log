@@ -44,7 +44,38 @@ public final class CaptureChecks {
         ring.store(new byte[800]);
         ring.store(new byte[800]);
         check(ring.getFrameCount() == 1 && ring.getAllocatedSize() <= 1000, "byte cap");
+        checkPersistenceBoundary();
         System.out.println("PASS B04: gap and recovery coordinates, separate downstream loss, packet policy, 120 s and byte caps");
+    }
+
+    private static void checkPersistenceBoundary() throws Exception {
+        PersistenceBoundary policy = new PersistenceBoundary(true);
+        long firstRecorder = policy.generation();
+        policy.change(false);
+        long forbiddenRecorder = policy.generation();
+        check(!policy.canPersist(firstRecorder) && !policy.canPersist(forbiddenRecorder),
+                "denial invalidates queued reads");
+        policy.change(true);
+        long freshRecorder = policy.generation();
+        check(!policy.canPersist(forbiddenRecorder) && !policy.canPersist(firstRecorder)
+                && policy.canPersist(freshRecorder), "only a fresh recorder after grant may persist");
+
+        CaptureTimeline timeline = new CaptureTimeline();
+        timeline.start("policy-boundary", 0, 1000);
+        OpusRingBuffer ring = new OpusRingBuffer();
+        ring.allocate(4096);
+        byte[] pcm = new byte[1920];
+        for (long reader : new long[] {forbiddenRecorder, freshRecorder}) {
+            CaptureTimeline.Position position = timeline.accept(pcm, pcm.length, 20_000_000,
+                    15, 1, policy.canPersist(reader));
+            ring.store(new byte[] {(byte) reader}, position);
+        }
+        int[] exported = {0};
+        ring.readPersistable(0, (position, packet) -> {
+            check(packet[0] == freshRecorder, "queued forbidden PCM became visible in history");
+            exported[0]++;
+        });
+        check(exported[0] == 1, "fresh history remains available");
     }
 
     private static void check(boolean condition, String reason) {
