@@ -42,4 +42,6 @@
     <string name="local_resumed">Возобновлено</string>
     <string name="local_closed">Закрыто</string>
     <string name="local_archive_orphan">Файл без индекса</string>
+    <string name="local_fallback">Резервное сохранение</string>
+    <string name="local_fallback_unknown">Резервное сохранение · активность неизвестна</string>
 </resources>

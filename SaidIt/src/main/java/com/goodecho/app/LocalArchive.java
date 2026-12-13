@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Single disk owner. Input commands contain coordinates only; PCM stays in the L0 ring. */
 final class LocalArchive {
-    enum Status { READY, SAVING, QUOTA, ERROR }
+    enum Status { READY, SAVING, FALLBACK, QUOTA, ERROR }
     static final String QUOTA_KEY = "local_archive_quota_mib";
     static final int DEFAULT_QUOTA = 1024;
     private static final long HEADER_RESERVE = 1024;
@@ -36,6 +36,7 @@ final class LocalArchive {
     private final ThreadPoolExecutor io = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(128), task -> new Thread(task, "LifeLog-Store"));
     private final AtomicBoolean packetUpdate = new AtomicBoolean();
+    private final ArchiveHandoff handoff = new ArchiveHandoff();
     private volatile Status status = Status.READY;
     private volatile boolean overloaded;
     private volatile long used, stagedBytes;
@@ -43,6 +44,7 @@ final class LocalArchive {
     private long anchorNs, anchorUtc, spanNumber, spanUtc, next, desiredEnd, observedEnd, checkpointEnd, acceptedEnd;
     private long eventFirst, eventLast, provisionalEnd = -1;
     private volatile boolean intent;
+    private boolean fallback;
     private CaptureTimeline.Position position;
     private OpusRingBuffer ring;
     private Chunk chunk;
@@ -110,11 +112,14 @@ final class LocalArchive {
 
     private interface Command { void run() throws Exception; }
 
-    private void submit(Command command) {
+    private void submit(Command command) { submit(command, null); }
+
+    private void submit(Command command, OpusRingBuffer.Seal seal) {
         try {
             io.execute(() -> {
                 try {
-                    if (overloaded && chunk != null) {
+                    if (overloaded && intent) {
+                        if (span != null && next < desiredEnd) note("AUDIO_UNAVAILABLE", next, desiredEnd);
                         intent = false;
                         finishChunk();
                     }
@@ -123,9 +128,12 @@ final class LocalArchive {
                     status = Status.ERROR;
                     Log.e("LifeLog-Store", "Local archive operation failed", failure);
                     abandonChunk();
+                } finally {
+                    if (seal != null) handoff.release(seal);
                 }
             });
         } catch (RejectedExecutionException full) {
+            if (seal != null) handoff.release(seal);
             // Unknown coverage after overload must never be treated as saved.
             overloaded = true;
             status = Status.ERROR;
@@ -166,7 +174,8 @@ final class LocalArchive {
         });
     }
 
-    void gap(String id, long startNs, long lastFrame, String reason) {
+    void gap(String id, long startNs, long lastFrame, String reason, OpusRingBuffer source) {
+        OpusRingBuffer.Seal sealed = handoff.seal(source);
         submit(() -> {
             if (!id.equals(session)) return;
             closeSpan(lastFrame);
@@ -174,15 +183,16 @@ final class LocalArchive {
             gap = EventIndex.id();
             index.add("gaps", values("id", gap, "session", session, "utc", utc(startNs),
                     "reason", reason, "result", "PENDING"));
-        });
+        }, sealed);
     }
 
-    void stop(String id, long endNs, long lastFrame) {
+    void stop(String id, long endNs, long lastFrame, OpusRingBuffer source) {
+        OpusRingBuffer.Seal sealed = handoff.seal(source);
         submit(() -> {
             if (!id.equals(session)) return;
             closeSpan(lastFrame);
             end(id, endNs);
-        });
+        }, sealed);
     }
 
     private void end(String id, long endNs) throws Exception {
@@ -215,11 +225,25 @@ final class LocalArchive {
     }
 
     void analysisFailed(CaptureTimeline.Position pos) {
+        if (!pos.persistenceAllowed) return;
         submit(() -> {
-            if (!matches(pos) || !pos.persistenceAllowed) return;
-            finishIntent();
+            if (!matches(pos) || fallback) return;
             finishEvent();
-            observe("UNKNOWN", observedEnd);
+            if (pos.startFrame > observedEnd) {
+                closeObservation(observedEnd);
+                note("UNKNOWN", observedEnd, pos.startFrame);
+                observedEnd = pos.startFrame;
+            }
+            observe("FALLBACK_UNKNOWN", observedEnd);
+            fallback = true;
+            if (overloaded || status == Status.ERROR || status == Status.QUOTA) return;
+            status = Status.FALLBACK;
+            if (!intent) {
+                intent = true;
+                next = ArchiveRange.firstPacket(pos.startFrame, next);
+                desiredEnd = next;
+            }
+            flush();
         });
     }
 
@@ -227,7 +251,7 @@ final class LocalArchive {
         // Forbidden spans have only structural metadata from capture, never content observations.
         if (!pos.persistenceAllowed) return;
         submit(() -> {
-            if (!matches(pos)) return;
+            if (!matches(pos) || fallback) return;
             acceptedEnd = Math.max(acceptedEnd, at);
             long from = Math.max(pos.startFrame, classifiedAt - 1536);
             if (classifiedAt > observedEnd) {
@@ -271,7 +295,7 @@ final class LocalArchive {
     void boundary(CaptureTimeline.Position pos, BoundaryDetector.Event boundary) {
         if (!pos.persistenceAllowed) return;
         submit(() -> {
-            if (!matches(pos) || event == null) return;
+            if (!matches(pos) || fallback || event == null) return;
             long left = pos.startFrame + boundary.left() * 3;
             long right = boundary.right() < 0 ? -1 : pos.startFrame + boundary.right() * 3;
             long applied = boundary.state().equals("RESUMED") ? Math.max(eventLast, right) : left;
@@ -316,7 +340,19 @@ final class LocalArchive {
     }
 
     private void flush() throws Exception {
-        for (OpusRingBuffer.Packet packet : ring.packets(position, next, desiredEnd)) {
+        if (fallback) {
+            long end = handoff.end(ring, position);
+            if (end > desiredEnd) desiredEnd = end;
+            if (end > observedEnd) observedEnd = end;
+            if (end > acceptedEnd) acceptedEnd = end;
+            if (observedEnd - checkpointEnd >= 2 * 48000L) {
+                checkpointEnd = observedEnd;
+                index.change("spans", span, values("end_frame", observedEnd));
+                index.change("observations", observation, values("end_utc", frameUtc(observedEnd),
+                        "last", observedEnd));
+            }
+        }
+        for (OpusRingBuffer.Packet packet : handoff.read(ring, position, next, desiredEnd)) {
             if (packet.first > next) {
                 finishChunk();
                 note("AUDIO_UNAVAILABLE", next, packet.first);
@@ -335,7 +371,7 @@ final class LocalArchive {
                 chunk = new Chunk(directory, next);
                 index.add("chunks", values("id", chunk.id, "session", session, "span", span, "utc", frameUtc(next),
                         "first", next, "last", next, "state", "WRITING"));
-                status = Status.SAVING;
+                status = fallback ? Status.FALLBACK : Status.SAVING;
             }
             chunk.writer.writeFrame(packet.bytes, 0, packet.bytes.length);
             next = chunk.last = packet.first + OpusRingBuffer.FRAME_SIZE;
@@ -416,9 +452,14 @@ final class LocalArchive {
 
     private void closeSpan(long lastFrame) throws Exception {
         if (span == null) return;
+        if (fallback && intent) desiredEnd = Math.max(desiredEnd, ArchiveRange.packetEnd(lastFrame));
         finishIntent();
         finishEvent();
-        if (position.persistenceAllowed && lastFrame > observedEnd) {
+        if (fallback) {
+            closeObservation(Math.max(lastFrame, observedEnd));
+            if (status == Status.FALLBACK) status = Status.READY;
+            fallback = false;
+        } else if (position.persistenceAllowed && lastFrame > observedEnd) {
             closeObservation(observedEnd);
             note("UNKNOWN", observedEnd, lastFrame);
         } else closeObservation(Math.max(lastFrame, observedEnd));

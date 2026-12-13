@@ -176,7 +176,7 @@ public class SaidItService extends Service {
             captureStarted = false;
             audioHandler.removeCallbacks(audioReader);
             closeSource();
-            archive.stop(ending, SystemClock.elapsedRealtimeNanos(), timeline.spanFrames());
+            archive.stop(ending, SystemClock.elapsedRealtimeNanos(), timeline.spanFrames(), opusRingBuffer);
             subscribePcm(false);
             timeline.finish(SystemClock.elapsedRealtimeNanos());
             opusRingBuffer.clear();
@@ -217,7 +217,7 @@ public class SaidItService extends Service {
         timeline.interrupt(SystemClock.elapsedRealtimeNanos(), reason);
         l1.captureGap(sessionId);
         String id = sessionId;
-        if (id != null) archive.gap(id, timeline.gapStartNs(), timeline.spanFrames(), reason);
+        if (id != null) archive.gap(id, timeline.gapStartNs(), timeline.spanFrames(), reason, opusRingBuffer);
         closeSource();
         opusRingBuffer.clear();
         if (opusFileWriter != null)
@@ -583,6 +583,8 @@ public class SaidItService extends Service {
 
     boolean analysisStorageAllowed() { return persistence.isAllowed(); }
 
+    boolean archiveFallback() { return archive.status() == LocalArchive.Status.FALLBACK; }
+
     public interface StateCallback {
         public void state(boolean listeningEnabled, boolean recording, float memorized, float totalMemory, float recorded);
     }
@@ -701,7 +703,7 @@ public class SaidItService extends Service {
             timeline.interrupt(SystemClock.elapsedRealtimeNanos(), "PERSISTENCE_BOUNDARY");
             l1.captureGap(sessionId);
             String id = sessionId;
-            if (id != null) archive.gap(id, timeline.gapStartNs(), timeline.spanFrames(), "PERSISTENCE_BOUNDARY");
+            if (id != null) archive.gap(id, timeline.gapStartNs(), timeline.spanFrames(), "PERSISTENCE_BOUNDARY", opusRingBuffer);
         }
         closeSource();
         opusRingBuffer.clear();
@@ -767,6 +769,7 @@ public class SaidItService extends Service {
         details.setTextViewText(R.id.capture_metric_errors, Long.toString(outputErrors));
 
         String summary = getString(R.string.capture_summary, storage, buffer);
+        if (archive.status() == LocalArchive.Status.FALLBACK) summary += " · " + getString(R.string.local_fallback);
         if (archive.status() == LocalArchive.Status.QUOTA) summary += " · " + getString(R.string.local_quota_reached);
         if (archive.status() == LocalArchive.Status.ERROR) summary += " · " + getString(R.string.local_error);
         return new NotificationCompat.Builder(this, YOUR_NOTIFICATION_CHANNEL_ID)

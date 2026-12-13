@@ -164,6 +164,7 @@ public class SaidItFragment extends Fragment {
                 getString(echo.analysisStorageAllowed() ? R.string.capture_storage_allowed
                         : R.string.capture_storage_denied),
                 status.candidates, status.closed, status.errors, status.losses);
+        if (echo.archiveFallback()) text += "\n" + getString(R.string.local_fallback_unknown);
         if (status.transitions.length > 0)
             text += "\n" + android.text.TextUtils.join("\n", status.transitions);
         if (!text.contentEquals(l1Status.getText())) l1Status.setText(text);

@@ -2,6 +2,7 @@ package com.goodecho.app;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 
 public class OpusRingBuffer {
 
@@ -122,6 +123,40 @@ public class OpusRingBuffer {
             if (position.startFrame >= first) result.add(new Packet(position.startFrame, frames[index]));
         }
         return result;
+    }
+
+    static final class Seal {
+        final CaptureTimeline.Position first;
+        final List<OpusRingBuffer.Packet> packets;
+
+        Seal(CaptureTimeline.Position first, List<OpusRingBuffer.Packet> packets) {
+            this.first = first;
+            this.packets = packets;
+        }
+
+        boolean matches(CaptureTimeline.Position pos) {
+            return first.sessionId.equals(pos.sessionId) && first.spanId == pos.spanId;
+        }
+
+        long end() {
+            return packets.get(packets.size() - 1).first + OpusRingBuffer.FRAME_SIZE;
+        }
+    }
+
+    synchronized Seal archiveSeal() {
+        if (!persistenceAllowed || count == 0) return null;
+        CaptureTimeline.Position first = positions[head];
+        if (first == null || !first.persistenceAllowed) return null;
+        java.util.List<Packet> detached = packets(first, first.startFrame, Long.MAX_VALUE);
+        return detached.isEmpty() ? null : new Seal(first, detached);
+    }
+
+    synchronized long archiveEnd(CaptureTimeline.Position source) {
+        if (!persistenceAllowed || count == 0) return -1;
+        CaptureTimeline.Position tail = positions[(head + count - 1) % capacity];
+        if (tail == null || !tail.persistenceAllowed || tail.spanId != source.spanId
+                || !tail.sessionId.equals(source.sessionId)) return -1;
+        return tail.startFrame + FRAME_SIZE;
     }
 
     public synchronized void clear() {

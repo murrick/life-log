@@ -42,4 +42,6 @@
     <string name="local_resumed">Resumed</string>
     <string name="local_closed">Closed</string>
     <string name="local_archive_orphan">Unindexed file</string>
+    <string name="local_fallback">Fallback saving</string>
+    <string name="local_fallback_unknown">Fallback saving · activity unknown</string>
 </resources>

@@ -59,7 +59,57 @@ public final class ArchiveChecks {
         check(ring.packets(otherSpan, 0, end).isEmpty(), "R01 no forbidden pre-roll");
         ring.setPersistenceAllowed(true);
         check(ring.packets(otherSpan, 0, end).isEmpty(), "R01 no recovery of denied history");
+        checkDelayedFinalization(packet);
         System.out.println("PASS: packet stitch, independent 60 s chunks, quota, authorization, valid and damaged Ogg");
+    }
+
+    private static CaptureTimeline.Position position(long span, boolean allowed) {
+        return new CaptureTimeline.Position("session", span, 0, 0, 15, 1, allowed, 0, 0);
+    }
+
+    private static void checkDelayedFinalization(byte[] bytes) {
+        OpusRingBuffer ring = new OpusRingBuffer();
+        ring.allocate(Long.MAX_VALUE);
+        ArchiveHandoff handoff = new ArchiveHandoff();
+        CaptureTimeline.Position old = position(1, true);
+        ring.store(bytes, old);
+        ring.store(bytes, old.advance(960));
+        ring.store(bytes, old.advance(1920));
+        java.util.Queue<Runnable> delayed = new java.util.ArrayDeque<>();
+        // Analysis and stop are already ordered on the disk executor, but neither has run.
+        delayed.add(() -> {
+            List<OpusRingBuffer.Packet> requested = handoff.read(ring, old, 960, 1920);
+            check(requested.size() == 1 && requested.get(0).first == 960 && requested.get(0).bytes == bytes,
+                    "delayed requested audio survives clearing without copying bytes");
+        });
+        OpusRingBuffer.Seal sealed = handoff.seal(ring);
+        check(sealed != null, "authorized buffer sealed");
+        check(handoff.read(ring, position(1, false), 0, 960).isEmpty()
+                && handoff.end(ring, position(1, false)) == -1, "denial dominates a matching handoff");
+        delayed.add(() -> {
+            check(handoff.end(ring, old) == 2880, "delayed fallback end still belongs to old span");
+            check(handoff.read(ring, old, 1920, 3840).size() == 1, "unavailable tail is not fabricated");
+            handoff.release(sealed);
+        });
+
+        ring.clear();
+        ring.setPersistenceAllowed(false);
+        CaptureTimeline.Position denied = position(2, false);
+        ring.store(bytes, denied);
+        check(handoff.seal(ring) == null && handoff.end(ring, denied) == -1, "no fallback in denied epoch");
+        ring.setPersistenceAllowed(true);
+        CaptureTimeline.Position fresh = position(3, true);
+        ring.store(bytes, fresh);
+        OpusRingBuffer.Seal freshSeal = handoff.seal(ring);
+        check(freshSeal != null, "second outstanding handoff");
+        ring.clear();
+        ring.store(bytes, position(4, true));
+        check(handoff.seal(ring) == null, "handoff memory bound");
+        while (!delayed.isEmpty()) delayed.remove().run();
+        check(handoff.read(ring, old, 0, 2880).isEmpty(), "released span cannot mix with live span");
+        handoff.release(freshSeal);
+        check(handoff.read(ring, fresh, 0, 960).isEmpty(), "fresh seal released");
+        System.out.println("PASS R01/R02: deny fallback, bounded handoff and delayed archive after ring clear");
     }
 
     private static void reject(File invalid) throws Exception {
