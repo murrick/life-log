@@ -49,6 +49,7 @@ final class L1Worker {
     }
 
     private final AssetManager assets;
+    private final LocalArchive archive;
     private final BiFunction<String, Long, CaptureTimeline.Block> poll;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(
             job -> new Thread(job, "LifeLog-L1"));
@@ -70,9 +71,10 @@ final class L1Worker {
     private long lastSpeechEnd;
     private boolean mayPersist;
 
-    L1Worker(AssetManager assets, BiFunction<String, Long, CaptureTimeline.Block> poll) {
+    L1Worker(AssetManager assets, BiFunction<String, Long, CaptureTimeline.Block> poll, LocalArchive archive) {
         this.assets = assets;
         this.poll = poll;
+        this.archive = archive;
     }
 
     synchronized void start(String id, int preRoll, int hold) {
@@ -179,8 +181,10 @@ final class L1Worker {
                     CaptureTimeline.Block latest = poll.apply(current.id, current.span);
                     if (matches(current, latest)) {
                         if (continuity.advance(latest) == L1Continuity.Break.NONE) {
+                            archive.analysisBreak(pos, boundary == L1Continuity.Break.DOWNSTREAM_LOSS);
                             mayPersist = pos.persistenceAllowed;
                             consume(block.pcm);
+                            boundary = L1Continuity.Break.NONE;
                         } else {
                             continuity.lostFrames += block.pcm.length / 2;
                             if (boundary != L1Continuity.Break.CAPTURE_GAP)
@@ -193,6 +197,7 @@ final class L1Worker {
                 }
             }
             if (input != current) return;
+            archive.analysisBreak(pos, boundary == L1Continuity.Break.DOWNSTREAM_LOSS);
             mayPersist = pos.persistenceAllowed;
             consume(block.pcm);
             if (input != current) return;
@@ -206,6 +211,7 @@ final class L1Worker {
             Log.w("LifeLog-L1", "Analysis stopped for this capture span", failure);
             failedSpan = pos.spanId;
             errors++;
+            archive.analysisFailed(pos);
             resetSegment();
             if (input == current) publish(State.ERROR);
         }
@@ -233,10 +239,21 @@ final class L1Worker {
             // Advance at the model window cadence, independent of capture block size.
             vad.publish(signal.samples);
             gate.observe(signal.samples, vad.watermark(), vad.speech, mayPersist);
+            if (mayPersist) {
+                long first = segmentStart.startFrame;
+                long requested = gate.permittedFrom();
+                boolean speech = vad.speech;
+                boolean quiet = vad.isAtUnheldWatermark() && vad.watermark() - 512 >= lastSpeechEnd;
+                archive.observed(segmentStart, first + signal.samples * 3,
+                        requested < 0 ? -1 : first + requested * 3,
+                        first + (speech ? signal.samples : vad.watermark()) * 3,
+                        speech ? "SPEECH" : quiet ? "NON_SPEECH" : "UNKNOWN");
+            }
         });
     }
 
     private void event(BoundaryDetector.Event event) {
+        if (mayPersist) archive.boundary(segmentStart, event);
         if (event.state().equals("PROVISIONAL_END")) candidates++;
         if (event.state().equals("CLOSED")) closed++;
         long ms = (segmentStart.spanStartNs - segmentStart.sessionStartNs) / 1000000

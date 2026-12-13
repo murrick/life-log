@@ -35,6 +35,9 @@
             android:exported="false">
         </service>
 
+        <activity android:name=".TimelineActivity" android:exported="false"
+            android:label="@string/local_timeline" />
+
         <activity
             android:name=".SettingsActivity"
             android:parentActivityName=".SaidItActivity" >

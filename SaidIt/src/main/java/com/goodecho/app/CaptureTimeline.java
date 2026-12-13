@@ -78,6 +78,10 @@ final class CaptureTimeline {
         open = false;
     }
 
+    long spanFrames() { return spanFrames; }
+
+    long gapStartNs() { return gapStart; }
+
     boolean isOpen() { return open; }
 
     Position accept(byte[] pcm, int bytes, long now, int type, int id, boolean mayPersist) {

@@ -261,6 +261,10 @@ public class SaidItFragment extends Fragment {
         listenButton = (Button) rootView.findViewById(R.id.listen_button);
         l1Status = (TextView) rootView.findViewById(R.id.l1_status);
         rootView.findViewById(R.id.l1_settings).setOnClickListener(v -> configureGate());
+        rootView.findViewById(R.id.local_timeline).setOnClickListener(v -> {
+            Activity host = getActivity();
+            if (host != null) startActivity(new Intent(host, TimelineActivity.class));
+        });
         if (listenButton != null) {
             listenButton.setOnClickListener(listenButtonClickListener);
         }
@@ -541,7 +545,13 @@ public class SaidItFragment extends Fragment {
 
     private void updatePickerLimit() {
         if (saveButton == null || memoryLimitNotice == null) return;
-        saveButton.setEnabled(maxMemorizedSeconds > 0);
+        boolean allowed = echo != null && echo.analysisStorageAllowed();
+        saveButton.setEnabled(allowed && maxMemorizedSeconds > 0);
+        if (echo != null && !allowed) {
+            memoryLimitNotice.setText(R.string.capture_storage_blocked);
+            memoryLimitNotice.setVisibility(View.VISIBLE);
+            return;
+        }
         if (!pickerEntries.isEmpty() && currentSelectedPosition >= 0 && currentSelectedPosition < pickerEntries.size()) {
             int selected = pickerEntries.get(currentSelectedPosition).secondsAgo;
             if (selected > maxMemorizedSeconds && maxMemorizedSeconds > 0) {

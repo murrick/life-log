@@ -96,6 +96,34 @@ public class OpusRingBuffer {
         }
     }
 
+    static final class Packet {
+        final long first;
+        final byte[] bytes;
+
+        Packet(long first, byte[] bytes) {
+            this.first = first;
+            this.bytes = bytes;
+        }
+    }
+
+    /** Snapshot references only. The caller must never modify the packet bytes. */
+    synchronized java.util.List<Packet> packets(CaptureTimeline.Position source, long first, long end) {
+        java.util.List<Packet> result = new java.util.ArrayList<>();
+        if (!persistenceAllowed || count == 0) return result;
+        CaptureTimeline.Position earliest = positions[head];
+        if (earliest == null || !source.sessionId.equals(earliest.sessionId) || source.spanId != earliest.spanId)
+            return result;
+        long skip = Math.max(0, (first - earliest.startFrame) / FRAME_SIZE);
+        for (int i = (int) Math.min(count, skip); i < count; i++) {
+            int index = (head + i) % capacity;
+            CaptureTimeline.Position position = positions[index];
+            if (position == null || !position.persistenceAllowed || position.spanId != source.spanId
+                    || !position.sessionId.equals(source.sessionId) || position.startFrame + FRAME_SIZE > end) break;
+            if (position.startFrame >= first) result.add(new Packet(position.startFrame, frames[index]));
+        }
+        return result;
+    }
+
     public synchronized void clear() {
         Arrays.fill(frames, null);
         Arrays.fill(positions, null);

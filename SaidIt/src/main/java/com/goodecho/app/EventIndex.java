@@ -1,0 +1,145 @@
+package com.goodecho.app;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/** Private, versioned metadata. Files are published separately before marking COMPLETE. */
+final class EventIndex extends SQLiteOpenHelper {
+    EventIndex(Context context) {
+        super(context, new java.io.File(context.getNoBackupFilesDir(), "lifelog-events.db").getPath(), null, 1);
+    }
+
+    @Override public void onConfigure(SQLiteDatabase db) {
+        db.execSQL("PRAGMA synchronous=FULL");
+    }
+
+    @Override public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE sessions (id TEXT PRIMARY KEY, utc INTEGER NOT NULL, mono INTEGER NOT NULL, "
+                + "end_utc INTEGER, state TEXT NOT NULL)");
+        db.execSQL("CREATE TABLE spans (id TEXT PRIMARY KEY, session TEXT NOT NULL, number INTEGER NOT NULL, "
+                + "utc INTEGER NOT NULL, mono INTEGER NOT NULL, end_frame INTEGER NOT NULL DEFAULT 0, allowed INTEGER NOT NULL, "
+                + "UNIQUE(session,number))");
+        db.execSQL("CREATE TABLE gaps (id TEXT PRIMARY KEY, session TEXT NOT NULL, utc INTEGER NOT NULL, "
+                + "end_utc INTEGER, reason TEXT NOT NULL, result TEXT NOT NULL)");
+        db.execSQL("CREATE TABLE chunks (id TEXT PRIMARY KEY, session TEXT NOT NULL, span TEXT NOT NULL, "
+                + "utc INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, "
+                + "sha256 TEXT, state TEXT NOT NULL, UNIQUE(span,first))");
+        db.execSQL("CREATE TABLE events (id TEXT PRIMARY KEY, span TEXT NOT NULL, utc INTEGER NOT NULL, "
+                + "first INTEGER NOT NULL, last INTEGER NOT NULL, state TEXT NOT NULL)");
+        db.execSQL("CREATE TABLE boundaries (id TEXT PRIMARY KEY, event TEXT NOT NULL, kind TEXT NOT NULL, "
+                + "left_frame INTEGER NOT NULL, right_frame INTEGER, decision_frame INTEGER NOT NULL, "
+                + "available_frame INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE observations (id TEXT PRIMARY KEY, span TEXT, utc INTEGER NOT NULL, "
+                + "end_utc INTEGER, first INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL)");
+        db.execSQL("CREATE INDEX chunk_span ON chunks(span, state, first, last)");
+    }
+
+    @Override public void onUpgrade(SQLiteDatabase db, int from, int to) {
+        throw new IllegalStateException("Unsupported Event Store upgrade");
+    }
+
+    static String id() { return UUID.randomUUID().toString(); }
+
+    void add(String table, ContentValues values) {
+        getWritableDatabase().insertOrThrow(table, null, values);
+    }
+
+    void change(String table, String id, ContentValues values) {
+        getWritableDatabase().update(table, values, "id=?", new String[]{id});
+    }
+
+    void recover() {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.execSQL("UPDATE chunks SET state='INTERRUPTED' WHERE state='WRITING'");
+            db.execSQL("INSERT INTO observations(id,utc,state) "
+                    + "SELECT lower(hex(randomblob(16))), COALESCE((SELECT MAX(spans.utc+end_frame/48) "
+                    + "FROM spans WHERE spans.session=sessions.id),sessions.utc), 'UNKNOWN' FROM sessions WHERE state='ACTIVE'");
+            db.execSQL("UPDATE sessions SET state='INTERRUPTED' WHERE state='ACTIVE'");
+            db.execSQL("UPDATE gaps SET result='INTERRUPTED' WHERE result='PENDING'");
+            db.execSQL("UPDATE events SET state='INCOMPLETE' WHERE state IN ('OPEN','PROVISIONAL_END','RESUMED')");
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
+    static final class Row {
+        final String id, type, state, span;
+        final long utc, end, first, last;
+
+        Row(Cursor row) {
+            id = row.getString(0);
+            type = row.getString(1);
+            state = row.getString(2);
+            span = row.getString(3);
+            utc = row.getLong(4);
+            end = row.isNull(5) ? -1 : row.getLong(5);
+            first = row.getLong(6);
+            last = row.getLong(7);
+        }
+    }
+
+    List<Row> page(int offset) {
+        String sql = "SELECT * FROM ("
+                + "SELECT id,'EVENT' type,state,span,utc,utc+(last-first)/48 end_ms,first,last FROM events UNION ALL "
+                + "SELECT id,'CHUNK',state,span,utc,utc+(last-first)/48,first,last FROM chunks UNION ALL "
+                + "SELECT id,'OBSERVATION',state,span,utc,end_utc,first,last FROM observations UNION ALL "
+                + "SELECT id,'GAP',reason,NULL,utc,end_utc,0,0 FROM gaps UNION ALL "
+                + "SELECT id,'SESSION',state,NULL,utc,end_utc,0,0 FROM sessions"
+                + ") ORDER BY utc DESC,id LIMIT 40 OFFSET ?";
+        List<Row> rows = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, new String[]{Integer.toString(offset)})) {
+            while (cursor.moveToNext()) rows.add(new Row(cursor));
+        }
+        return rows;
+    }
+
+    static final class Fragment {
+        final String id, hash;
+        final long first, last, from, to;
+
+        Fragment(String id, long first, long last, long from, long to, String hash) {
+            this.id = id;
+            this.first = first;
+            this.last = last;
+            this.from = from;
+            this.to = to;
+            this.hash = hash;
+        }
+    }
+
+    List<Fragment> fragments(Row row, int offset) {
+        List<Fragment> result = new ArrayList<>();
+        if (row.span == null || row.last <= row.first) return result;
+        String where = row.type.equals("CHUNK") ? "id=?" : "span=? AND first<? AND last>?";
+        String[] args = row.type.equals("CHUNK") ? new String[]{row.id, Integer.toString(offset)}
+                : new String[]{row.span, Long.toString(row.last), Long.toString(row.first), Integer.toString(offset)};
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT id,first,last,sha256 FROM chunks WHERE state='COMPLETE' AND "
+                + where + " ORDER BY first LIMIT 40 OFFSET ?", args)) {
+            while (c.moveToNext()) {
+                long first = c.getLong(1), last = c.getLong(2);
+                result.add(new Fragment(c.getString(0), first, last, Math.max(first, row.first),
+                        Math.min(last, row.last), c.getString(3)));
+            }
+        }
+        return result;
+    }
+
+    long availableFrames(Row row) {
+        if (row.span == null || row.last <= row.first) return 0;
+        String where = row.type.equals("CHUNK") ? " AND id=?" : "";
+        List<String> args = new ArrayList<>(java.util.Arrays.asList(Long.toString(row.last), Long.toString(row.first),
+                row.span, Long.toString(row.last), Long.toString(row.first)));
+        if (row.type.equals("CHUNK")) args.add(row.id);
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT COALESCE(SUM(MIN(last,CAST(? AS INTEGER))-MAX(first,CAST(? AS INTEGER))),0) FROM chunks "
+                + "WHERE state='COMPLETE' AND span=? AND first<? AND last>?" + where, args.toArray(new String[0]))) {
+            return c.moveToFirst() ? c.getLong(0) : 0;
+        }
+    }
+}

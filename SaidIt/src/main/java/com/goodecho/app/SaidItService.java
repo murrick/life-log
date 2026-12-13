@@ -44,6 +44,8 @@ public class SaidItService extends Service {
     private AudioSourceProvider.Observation route;
     private final CaptureTimeline timeline = new CaptureTimeline();
     private L1Worker l1;
+    private LocalArchive archive;
+    private long archiveSpan;
     private final byte[] input = new byte[8192];
     private final byte[] packet = new byte[OpusRingBuffer.MAX_PACKET_BYTES];
     private static final long RETRY_MS = 1000;
@@ -90,7 +92,8 @@ public class SaidItService extends Service {
     public void onCreate() {
 
         liveService = this;
-        l1 = new L1Worker(getAssets(), timeline::poll);
+        archive = LocalArchive.get(this);
+        l1 = new L1Worker(getAssets(), timeline::poll, archive);
         persistence = new PersistenceBoundary(getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE)
                 .getBoolean(PERSISTENCE_ALLOWED_KEY, true));
         removeCaptureNotification(this);
@@ -164,7 +167,8 @@ public class SaidItService extends Service {
 
     private synchronized void endSession(boolean stop) {
         if (sessionId == null) return;
-        l1.stop(sessionId);
+        String ending = sessionId;
+        l1.stop(ending);
         sessionId = null;
         state = STATE_READY;
         pendingRecording = null;
@@ -172,6 +176,7 @@ public class SaidItService extends Service {
             captureStarted = false;
             audioHandler.removeCallbacks(audioReader);
             closeSource();
+            archive.stop(ending, SystemClock.elapsedRealtimeNanos(), timeline.spanFrames());
             subscribePcm(false);
             timeline.finish(SystemClock.elapsedRealtimeNanos());
             opusRingBuffer.clear();
@@ -211,6 +216,8 @@ public class SaidItService extends Service {
     private void interruptSource(String reason) {
         timeline.interrupt(SystemClock.elapsedRealtimeNanos(), reason);
         l1.captureGap(sessionId);
+        String id = sessionId;
+        if (id != null) archive.gap(id, timeline.gapStartNs(), timeline.spanFrames(), reason);
         closeSource();
         opusRingBuffer.clear();
         if (opusFileWriter != null)
@@ -534,10 +541,15 @@ public class SaidItService extends Service {
             route = after;
             position = timeline.accept(input, read, SystemClock.elapsedRealtimeNanos(),
                     after.deviceType, after.deviceId, persistence.canPersist(sourceGeneration));
+            if (archiveSpan != position.spanId) {
+                archiveSpan = position.spanId;
+                archive.span(position);
+            }
             l1.pcmReady(position);
         }
         try {
             encode(position, read);
+            if (position.persistenceAllowed) archive.packetsReady();
         } catch (OpusException | IOException error) {
             outputErrors++;
             pcmBufBytes = 0;
@@ -582,7 +594,7 @@ public class SaidItService extends Service {
         audioHandler.post(new Runnable() {
             @Override
             public void run() {
-                int frameCount = opusRingBuffer.getFrameCount();
+                int frameCount = opusRingBuffer.getPersistableFrameCount();
                 float frameSeconds = (float) frameCount * OpusRingBuffer.FRAME_SIZE / SAMPLE_RATE;
 
                 int recordedSamples = 0;
@@ -642,10 +654,14 @@ public class SaidItService extends Service {
             mainHandler.post(permissionCheck);
             audioHandler.post(() -> {
                 if (!id.equals(sessionId) || captureStarted) return;
-                timeline.start(id, SystemClock.elapsedRealtimeNanos(), System.currentTimeMillis());
+                long started = SystemClock.elapsedRealtimeNanos();
+                long utc = System.currentTimeMillis();
+                timeline.start(id, started, utc);
                 android.content.SharedPreferences prefs = getSharedPreferences(PACKAGE_NAME, MODE_PRIVATE);
                 synchronized (SaidItService.this) {
                     if (!id.equals(sessionId)) return;
+                    archiveSpan = 0;
+                    archive.start(id, started, utc, opusRingBuffer);
                     l1.start(id, prefs.getInt(L1Worker.PRE_ROLL_KEY, PersistenceGate.PRE_ROLL_SECONDS),
                             prefs.getInt(L1Worker.HOLD_KEY, PersistenceGate.HOLD_SECONDS));
                 }
@@ -684,6 +700,8 @@ public class SaidItService extends Service {
         if (source != null) {
             timeline.interrupt(SystemClock.elapsedRealtimeNanos(), "PERSISTENCE_BOUNDARY");
             l1.captureGap(sessionId);
+            String id = sessionId;
+            if (id != null) archive.gap(id, timeline.gapStartNs(), timeline.spanFrames(), "PERSISTENCE_BOUNDARY");
         }
         closeSource();
         opusRingBuffer.clear();
@@ -748,9 +766,12 @@ public class SaidItService extends Service {
         details.setTextViewText(R.id.capture_metric_attempts, Long.toString(attempts));
         details.setTextViewText(R.id.capture_metric_errors, Long.toString(outputErrors));
 
+        String summary = getString(R.string.capture_summary, storage, buffer);
+        if (archive.status() == LocalArchive.Status.QUOTA) summary += " · " + getString(R.string.local_quota_reached);
+        if (archive.status() == LocalArchive.Status.ERROR) summary += " · " + getString(R.string.local_error);
         return new NotificationCompat.Builder(this, YOUR_NOTIFICATION_CHANNEL_ID)
                 .setContentTitle(title)
-                .setContentText(getString(R.string.capture_summary, storage, buffer))
+                .setContentText(summary)
                 .setSmallIcon(R.drawable.ic_stat_notify_recording)
                 .setContentIntent(pendingIntent)
                 .setOnlyAlertOnce(true)
