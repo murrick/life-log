@@ -11,8 +11,11 @@ import java.util.UUID;
 
 /** Private, versioned metadata. Files are published separately before marking COMPLETE. */
 final class EventIndex extends SQLiteOpenHelper {
+    private final Context app;
+
     EventIndex(Context context) {
-        super(context, new java.io.File(context.getNoBackupFilesDir(), "lifelog-events.db").getPath(), null, 1);
+        super(context, new java.io.File(context.getNoBackupFilesDir(), "lifelog-events.db").getPath(), null, 2);
+        app = context.getApplicationContext();
     }
 
     @Override public void onConfigure(SQLiteDatabase db) {
@@ -38,20 +41,30 @@ final class EventIndex extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE observations (id TEXT PRIMARY KEY, span TEXT, utc INTEGER NOT NULL, "
                 + "end_utc INTEGER, first INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL)");
         db.execSQL("CREATE INDEX chunk_span ON chunks(span, state, first, last)");
+        OutboxSchema.install(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int from, int to) {
-        throw new IllegalStateException("Unsupported Event Store upgrade");
+        if (from != 1 || to != 2) throw new IllegalStateException("Unsupported Event Store upgrade");
+        OutboxSchema.install(db);
     }
 
     static String id() { return UUID.randomUUID().toString(); }
 
     void add(String table, ContentValues values) {
         getWritableDatabase().insertOrThrow(table, null, values);
+        if ("observations".equals(table) || "events".equals(table)) scheduleDelivery();
     }
 
     void change(String table, String id, ContentValues values) {
         getWritableDatabase().update(table, values, "id=?", new String[]{id});
+        if ("COMPLETE".equals(values.getAsString("state")) || "gaps".equals(table)) scheduleDelivery();
+    }
+
+    private void scheduleDelivery() {
+        // A periodic job also restores work if coalesced scheduling is denied.
+        try { SyncEngine.batch(app); }
+        catch (RuntimeException unavailable) { /* Local persistence has already succeeded. */ }
     }
 
     void recover() {
@@ -60,11 +73,24 @@ final class EventIndex extends SQLiteOpenHelper {
         try {
             db.execSQL("UPDATE chunks SET state='INTERRUPTED' WHERE state='WRITING'");
             db.execSQL("INSERT INTO observations(id,utc,state) "
-                    + "SELECT lower(hex(randomblob(16))), COALESCE((SELECT MAX(spans.utc+end_frame/48) "
+                    + "SELECT CASE WHEN rowid<=(SELECT floor FROM sync_floor WHERE name='sessions')"
+                    + " THEN lower(hex(randomblob(16))) ELSE lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)"
+                    + "||'-8'||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6))) END, COALESCE((SELECT MAX(spans.utc+end_frame/48) "
                     + "FROM spans WHERE spans.session=sessions.id),sessions.utc), 'UNKNOWN' FROM sessions WHERE state='ACTIVE'");
             db.execSQL("UPDATE sessions SET state='INTERRUPTED' WHERE state='ACTIVE'");
             db.execSQL("UPDATE gaps SET result='INTERRUPTED' WHERE result='PENDING'");
             db.execSQL("UPDATE events SET state='INCOMPLETE' WHERE state IN ('OPEN','PROVISIONAL_END','RESUMED')");
+            OutboxSchema.closingObservation(db, null);
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
+    void closeObservation(String id, long utc, long frame) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.execSQL("UPDATE observations SET end_utc=?,last=? WHERE id=?", new Object[]{utc, frame, id});
+            OutboxSchema.closingObservation(db, id);
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
     }
@@ -90,6 +116,9 @@ final class EventIndex extends SQLiteOpenHelper {
                 + "SELECT id,'EVENT' type,state,span,utc,utc+(last-first)/48 end_ms,first,last FROM events UNION ALL "
                 + "SELECT id,'CHUNK',state,span,utc,utc+(last-first)/48,first,last FROM chunks UNION ALL "
                 + "SELECT id,'OBSERVATION',state,span,utc,end_utc,first,last FROM observations UNION ALL "
+                + "SELECT id,'IMPORT',CASE WHEN EXISTS(SELECT 1 FROM outbox "
+                + "WHERE kind='audio' AND outbox.id=manual_audio.id AND state IN ('PURGING','PURGED')) "
+                + "THEN 'PURGED' ELSE 'LOCAL' END,NULL,imported_ms,NULL,0,0 FROM manual_audio UNION ALL "
                 + "SELECT id,'GAP',reason,NULL,utc,end_utc,0,0 FROM gaps UNION ALL "
                 + "SELECT id,'SESSION',state,NULL,utc,end_utc,0,0 FROM sessions"
                 + ") ORDER BY utc DESC,id LIMIT 40 OFFSET ?";
@@ -129,6 +158,23 @@ final class EventIndex extends SQLiteOpenHelper {
             }
         }
         return result;
+    }
+
+    boolean deliveredWithoutCopy(Row row) {
+        if (row.state.equals("PURGED")) return true;
+        if (row.span == null || row.type.equals("CHUNK")) return false;
+        try (Cursor found = getReadableDatabase().rawQuery("SELECT 1 FROM chunks WHERE span=? AND state='PURGED'"
+                + " AND first<CAST(? AS INTEGER) AND last>CAST(? AS INTEGER) LIMIT 1",
+                new String[]{row.span, Long.toString(row.last), Long.toString(row.first)})) {
+            return found.moveToFirst();
+        }
+    }
+
+    String importHash(String id) {
+        try (Cursor row = getReadableDatabase().rawQuery("SELECT hash FROM outbox WHERE kind='audio' AND id=?"
+                + " AND label='MANUAL_IMPORT' AND state NOT IN ('PURGING','PURGED')", new String[]{id})) {
+            return row.moveToFirst() ? row.getString(0) : null;
+        }
     }
 
     long availableFrames(Row row) {

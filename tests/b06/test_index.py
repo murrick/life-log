@@ -4,6 +4,10 @@ import pathlib
 import re
 import sqlite3
 import tempfile
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "b07"))
+from schema_fixture import migrate
 
 source = pathlib.Path("SaidIt/src/main/java/com/goodecho/app/EventIndex.java").read_text()
 
@@ -28,11 +32,12 @@ with tempfile.TemporaryDirectory() as work:
     ])
     db.execute("INSERT INTO events VALUES ('event','span',1030,1440,2880960,'PROVISIONAL_END')")
     db.execute("INSERT INTO boundaries VALUES ('rev','event','PROVISIONAL_END',2880960,NULL,3000000,3001000)")
+    migrate(db)
     db.commit()
     db.close()
 
     db = sqlite3.connect(path)
-    recovery = source.split("void recover()", 1)[1].split("static final class Row", 1)[0]
+    recovery = source.split("void recover()", 1)[1].split("void closeObservation", 1)[0]
     for statement in re.findall(r"db.execSQL\((.*?)\);", recovery, re.S):
         db.execute(strings(statement))
     assert db.execute("SELECT state FROM chunks WHERE id='c'").fetchone() == ("INTERRUPTED",)

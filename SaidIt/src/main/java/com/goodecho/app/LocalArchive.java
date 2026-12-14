@@ -32,7 +32,10 @@ final class LocalArchive {
 
     final EventIndex index;
     private final Context app;
-    private final File directory;
+    private final File directory, imports;
+    private long importReservation;
+    private boolean importsReady;
+    private volatile long importedBytes, importingBytes;
     private final ThreadPoolExecutor io = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(128), task -> new Thread(task, "LifeLog-Store"));
     private final AtomicBoolean packetUpdate = new AtomicBoolean();
@@ -67,10 +70,18 @@ final class LocalArchive {
     private LocalArchive(Context context) {
         app = context;
         directory = new File(app.getNoBackupFilesDir(), "lifelog-audio");
+        imports = new File(app.getNoBackupFilesDir(), "lifelog-imports");
         index = new EventIndex(app);
         submit(() -> {
             if (!directory.mkdir() && !directory.isDirectory()) throw new IOException("Archive directory");
             index.recover();
+            try {
+                if (!imports.mkdir() && !imports.isDirectory()) throw new IOException("Import directory");
+                recoverImports();
+                importsReady = true;
+            } catch (IOException error) {
+                SyncEngine.settings(app).edit().putString("import_error", "IMPORT_STORAGE_UNAVAILABLE").apply();
+            }
             try (Cursor rows = index.getReadableDatabase().rawQuery(
                     "SELECT id,bytes FROM chunks WHERE state='COMPLETE'", null)) {
                 while (rows.moveToNext()) {
@@ -102,13 +113,67 @@ final class LocalArchive {
     void read(Runnable command) { submit(command::run); }
 
     Status status() { return status; }
-    long bytes() { return used + stagedBytes; }
+    long bytes() { return used + stagedBytes + importedBytes + importingBytes; }
 
     int quotaMiB() {
         return app.getSharedPreferences(SaidIt.PACKAGE_NAME, Context.MODE_PRIVATE).getInt(QUOTA_KEY, DEFAULT_QUOTA);
     }
 
     File file(String id) { return new File(directory, id + ".opus"); }
+
+    File importedFile(String id) { return new File(imports, id + ".audio"); }
+
+    private void recoverImports() throws IOException {
+        File[] entries = imports.listFiles();
+        if (entries == null) throw new IOException("Import directory unavailable");
+        for (File file : entries) {
+            String name = file.getName();
+            int suffix = name.lastIndexOf('.');
+            if (suffix < 0 || !ReceiverClient.uuid(name.substring(0, suffix))) continue;
+            if (name.endsWith(".part")) java.nio.file.Files.deleteIfExists(file.toPath());
+            else if (name.endsWith(".audio")) {
+                try (Cursor row = index.getReadableDatabase().rawQuery("SELECT 1 FROM manual_audio WHERE id=?",
+                        new String[]{name.substring(0, suffix)})) {
+                    if (!row.moveToFirst()) java.nio.file.Files.deleteIfExists(file.toPath());
+                }
+            }
+        }
+        syncDirectory(imports);
+    }
+
+    <T> java.util.concurrent.Future<T> storageTask(java.util.concurrent.Callable<T> command)
+            throws InterruptedException {
+        // Only background sync/import callers wait for a full archive queue.
+        java.util.concurrent.FutureTask<T> task = new java.util.concurrent.FutureTask<>(command);
+        try { io.execute(task); }
+        catch (RejectedExecutionException full) { io.getQueue().put(task); }
+        return task;
+    }
+
+    long reserveImport(long limit) throws IOException {
+        if (!importsReady || importReservation != 0) throw new IOException("Import storage unavailable");
+        updateUsage();
+        long quota = (long) quotaMiB() * 1024 * 1024;
+        long current = chunk == null ? 0 : chunk.estimated;
+        importReservation = Math.max(0, Math.min(limit, quota - used - importedBytes - current));
+        return importReservation;
+    }
+
+    void importProgress(long written) { importingBytes = written; }
+
+    void releaseImport() {
+        importingBytes = 0;
+        importReservation = 0;
+        updateUsage();
+    }
+
+    static void syncDirectory(File directory) throws IOException {
+        try {
+            FileDescriptor dir = Os.open(directory.getPath(), OsConstants.O_RDONLY, 0);
+            try { Os.fsync(dir); }
+            finally { Os.close(dir); }
+        } catch (android.system.ErrnoException error) { throw new IOException("Directory sync failed", error); }
+    }
 
     private interface Command { void run() throws Exception; }
 
@@ -360,7 +425,7 @@ final class LocalArchive {
             }
             long size = ArchiveRange.packetBytes(packet.bytes.length);
             long quota = (long) quotaMiB() * 1024 * 1024;
-            if (!ArchiveRange.fitsQuota(quota, used, chunk == null ? HEADER_RESERVE : chunk.estimated, size)) {
+            if (!ArchiveRange.fitsQuota(quota, used + importedBytes + importReservation, chunk == null ? HEADER_RESERVE : chunk.estimated, size)) {
                 finishChunk();
                 status = Status.QUOTA;
                 note("QUOTA", next, desiredEnd);
@@ -437,17 +502,26 @@ final class LocalArchive {
                 throw new IOException("Chunk SHA-256 mismatch");
             return file;
         } catch (IOException invalid) {
-            mark(fragment.id, "CORRUPT");
+            index.getWritableDatabase().execSQL("UPDATE chunks SET state='CORRUPT' WHERE id=? AND state='COMPLETE'",
+                    new Object[]{fragment.id});
             throw invalid;
         }
     }
+
+    void refreshUsage() { updateUsage(); }
 
     private void updateUsage() {
         File[] entries = directory.listFiles();
         if (entries == null) return;
         long total = 0;
-        for (File entry : entries) total += entry.length();
+        for (File entry : entries) if (chunk == null || !entry.equals(chunk.part)) total += entry.length();
         used = total;
+        File[] saved = imports.listFiles((dir, name) -> name.endsWith(".audio") || !importsReady && name.endsWith(".part"));
+        if (saved != null) {
+            long importTotal = 0;
+            for (File file : saved) importTotal += file.length();
+            importedBytes = importTotal;
+        }
     }
 
     private void closeSpan(long lastFrame) throws Exception {
@@ -486,7 +560,7 @@ final class LocalArchive {
 
     private void closeObservation(long frame) {
         if (observation == null) return;
-        index.change("observations", observation, values("end_utc", frameUtc(frame), "last", frame));
+        index.closeObservation(observation, frameUtc(frame), frame);
         observation = null;
     }
 

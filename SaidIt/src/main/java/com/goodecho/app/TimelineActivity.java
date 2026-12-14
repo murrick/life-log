@@ -50,6 +50,10 @@ public final class TimelineActivity extends Activity {
         root.addView(controls);
         button(controls, R.string.local_refresh, v -> refresh());
         button(controls, R.string.local_quota, v -> quota());
+        Button sync = new Button(this);
+        sync.setText("Синхронизация");
+        sync.setOnClickListener(v -> startActivity(new android.content.Intent(this, SyncActivity.class)));
+        root.addView(sync);
         stop = button(controls, R.string.local_stop_playback, v -> stopPlayback());
         stop.setEnabled(false);
         ScrollView scroll = new ScrollView(this);
@@ -96,15 +100,19 @@ public final class TimelineActivity extends Activity {
             try {
                 List<EventIndex.Row> rows = archive.index.page(requested);
                 long[] available = new long[rows.size()];
-                for (int i = 0; i < rows.size(); i++) available[i] = archive.index.availableFrames(rows.get(i));
+                boolean[] remote = new boolean[rows.size()];
+                for (int i = 0; i < rows.size(); i++) {
+                    available[i] = archive.index.availableFrames(rows.get(i));
+                    remote[i] = archive.index.deliveredWithoutCopy(rows.get(i));
+                }
                 main.post(() -> {
-                    if (visible && query == revision) show(rows, available);
+                    if (visible && query == revision) show(rows, available, remote);
                 });
             } catch (RuntimeException error) { message(R.string.local_read_error); }
         });
     }
 
-    private void show(List<EventIndex.Row> rows, long[] available) {
+    private void show(List<EventIndex.Row> rows, long[] available, boolean[] remote) {
         heading.setText(getString(R.string.local_volume, archive.bytes() / 1048576.0,
                 archive.quotaMiB(), label(archive.status().name())));
         items.removeAllViews();
@@ -121,10 +129,14 @@ public final class TimelineActivity extends Activity {
             String end = row.end < 0 ? getString(R.string.local_unknown_end) : date.format(new Date(row.end));
             String detail = getString(R.string.local_row, label(row.type), label(row.state),
                     date.format(new Date(row.utc)), end, available[i] / 48000.0);
+            boolean imported = row.type.equals("IMPORT");
+            if (imported) detail = "Импортировано " + date.format(new Date(row.utc)) + "\nВремя записи неизвестно";
+            if (remote[i]) detail += "\nДоставлено · локальная копия удалена";
             TextView text = new TextView(this);
             text.setText(detail);
             text.setPadding(0, 16, 0, 8);
             items.addView(text);
+            if (imported && !remote[i]) button(items, R.string.local_fragments, v -> playImport(row.id));
             if (available[i] > 0)
                 button(items, R.string.local_fragments, v -> fragments(row, 0));
         }
@@ -191,6 +203,27 @@ public final class TimelineActivity extends Activity {
                 });
             } catch (Exception invalid) { message(R.string.local_play_error); main.post(this::refreshIfVisible); }
         });
+    }
+
+    private void playImport(String id) {
+        stopPlayback();
+        int request = playback;
+        try {
+            if (archive.index.importHash(id) == null) return;
+            MediaPlayer nextPlayer = new MediaPlayer();
+            player = nextPlayer;
+            playUntil = Long.MAX_VALUE;
+            stop.setEnabled(true);
+            nextPlayer.setOnCompletionListener(p -> stopPlayback());
+            nextPlayer.setOnErrorListener((p, what, extra) -> {
+                stopPlayback();
+                message(R.string.local_play_error);
+                return true;
+            });
+            nextPlayer.setOnPreparedListener(p -> startPlayer(p, request));
+            nextPlayer.setDataSource(archive.importedFile(id).getAbsolutePath());
+            nextPlayer.prepareAsync();
+        } catch (Exception error) { stopPlayback(); message(R.string.local_play_error); }
     }
 
     private void startPlayer(MediaPlayer current, int request) {

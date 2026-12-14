@@ -24,6 +24,9 @@ public class SaidItActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        LocalArchive.get(this);
+        SyncEngine.schedule(this, false);
+        SyncEngine.restoreCleanup(this);
         setContentView(R.layout.activity_background_recorder);
     }
 

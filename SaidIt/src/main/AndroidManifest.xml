@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Basic functionality -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
@@ -14,6 +17,7 @@
 
     <application
         android:allowBackup="true"
+        android:networkSecurityConfig="@xml/sync_network_security"
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:largeHeap="true"
@@ -34,6 +38,17 @@
             android:enabled="true"
             android:exported="false">
         </service>
+
+        <service android:name=".SyncJob" android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
+
+        <activity android:name=".SyncActivity" android:exported="true" android:label="Синхронизация LifeLog">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+        </activity>
 
         <activity android:name=".TimelineActivity" android:exported="false"
             android:label="@string/local_timeline" />
