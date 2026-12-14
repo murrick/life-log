@@ -23,7 +23,15 @@ def baseline(db):
         db.execute(sql)
 
 
-def migrate(db):
+def migrate(db, references=True):
+    run_schema(db, "fresh" if references else "v2")
+
+
+def upgrade_references(db):
+    run_schema(db, "upgrade")
+
+
+def run_schema(db, mode):
     with tempfile.TemporaryDirectory() as work:
         work = pathlib.Path(work)
         sqlite = work / "SQLiteDatabase.java"
@@ -38,7 +46,9 @@ public class SQLiteDatabase {
 package com.goodecho.app;
 public class SchemaFixture {
     public static void main(String[] args) {
-        OutboxSchema.install(new android.database.sqlite.SQLiteDatabase());
+        android.database.sqlite.SQLiteDatabase db = new android.database.sqlite.SQLiteDatabase();
+        if (!args[0].equals("upgrade")) OutboxSchema.install(db);
+        if (!args[0].equals("v2")) OutboxSchema.installReferenceFinalization(db);
     }
 }
 """)
@@ -46,5 +56,5 @@ public class SchemaFixture {
     public void execSQL(String sql, Object[] args) { throw new UnsupportedOperationException(); }
     public void execSQL(String sql)"""))
         subprocess.run(["javac", "-d", str(work), str(sqlite), str(probe), str(JAVA / "OutboxSchema.java")], check=True)
-        for sql in subprocess.check_output(["java", "-cp", str(work), "com.goodecho.app.SchemaFixture"], text=True).splitlines():
+        for sql in subprocess.check_output(["java", "-cp", str(work), "com.goodecho.app.SchemaFixture", mode], text=True).splitlines():
             db.execute(sql)

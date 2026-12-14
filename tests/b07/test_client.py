@@ -59,6 +59,15 @@ try:
     assert first == send("STORED", "audio", capture_id, captured, opus)
     original_hash = hashlib.sha256(wav.read_bytes()).hexdigest()
     send("STORED", "audio", import_id, imported, wav)
+    # R01: independently delivered references may be added with a new event revision,
+    # whereas the identical observation must retain its originally published payload.
+    updated_refs = [{"object_id": capture_id, "start_frame": 400, "frame_count": 560}]
+    closed = dict(metadata, kind="CLOSED", end_utc=captured["end_utc"], audio_refs=updated_refs)
+    closed_ack = send("STORED", "event", event_id, closed, revision=2)
+    assert send("STORED", "event", event_id, closed, revision=2) == closed_ack
+    send("STORED", "event", event_id, dict(metadata, kind="OPEN"), revision=1)
+    send("METADATA_CONFLICT", "observation", observation_id, dict(metadata, kind="SPEECH", audio_refs=updated_refs))
+    send("STORED", "observation", observation_id, dict(metadata, kind="SPEECH"))
     assert hashlib.sha256(wav.read_bytes()).hexdigest() == original_hash
 
     fixture.halt()
@@ -93,7 +102,7 @@ raise SystemExit(main())
         assert db.execute("SELECT COUNT(*) FROM objects WHERE object_id=?", (lost_id,)).fetchone() == (1,)
         descriptor, = db.execute("SELECT descriptor FROM objects WHERE object_id=?", (import_id,)).fetchone()
         assert json.loads(descriptor) == imported
-        assert db.execute("SELECT COUNT(*) FROM metadata").fetchone() == (2,)
-    print("PASS: verified TLS, identity, CAPTURE and MANUAL_IMPORT bytes, metadata before audio, stable ACK, lost and invalid ACK")
+        assert db.execute("SELECT COUNT(*) FROM metadata").fetchone() == (3,)
+    print("PASS: verified TLS, identity, CAPTURE and MANUAL_IMPORT bytes, metadata before audio, stable ACK, lost and invalid ACK, event revision and observation immutability")
 finally:
     fixture.doCleanups()

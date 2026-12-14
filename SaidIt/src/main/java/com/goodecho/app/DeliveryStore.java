@@ -12,6 +12,9 @@ final class DeliveryStore {
     private static final String KEY = "kind=? AND id=? AND revision=?";
     private static final String SELECT = "SELECT kind,id,revision,span,session,start_ms,end_ms,first_frame,last_frame,"
             + " label,format,media_type,bytes,hash,payload,attempts FROM outbox";
+    private static final String REFERENCES_READY =
+            "(span IS NULL OR kind='audio' OR last_frame<=first_frame"
+            + " OR EXISTS(SELECT 1 FROM spans WHERE spans.id=outbox.span AND refs_sealed=1))";
     private final EventIndex index;
 
     DeliveryStore(EventIndex index) { this.index = index; }
@@ -60,7 +63,8 @@ final class DeliveryStore {
     }
 
     Item next() {
-        try (Cursor row = db().rawQuery(SELECT + " WHERE state='WAITING' AND next_attempt<=? ORDER BY next_attempt,rowid LIMIT 1",
+        try (Cursor row = db().rawQuery(SELECT + " WHERE state='WAITING' AND next_attempt<=? AND " + REFERENCES_READY
+                + " ORDER BY next_attempt,rowid LIMIT 1",
                 new String[]{Long.toString(System.currentTimeMillis())})) {
             return row.moveToFirst() ? new Item(row) : null;
         }
@@ -78,21 +82,7 @@ final class DeliveryStore {
                         .put("frame_count", item.last - item.first).put("sample_rate_hz", 48000);
         } else {
             data.put("kind", item.label);
-            JSONArray refs = new JSONArray();
-            if (item.span != null && item.last > item.first) {
-                try (Cursor chunks = db().rawQuery("SELECT id,first_frame,last_frame FROM outbox"
-                        + " WHERE kind='audio' AND span=? AND first_frame<CAST(? AS INTEGER) AND last_frame>CAST(? AS INTEGER)"
-                        + " ORDER BY first_frame,id LIMIT 129",
-                        new String[]{item.span, Long.toString(item.last), Long.toString(item.first)})) {
-                    while (chunks.moveToNext()) {
-                        if (refs.length() == 128) throw new ReceiverClient.Failure("TOO_MANY_AUDIO_REFS", false);
-                        long first = chunks.getLong(1);
-                        long from = Math.max(first, item.first);
-                        refs.put(new JSONObject().put("object_id", chunks.getString(0)).put("start_frame", from - first)
-                                .put("frame_count", Math.min(chunks.getLong(2), item.last) - from));
-                    }
-                }
-            }
+            JSONArray refs = references(item);
             if (refs.length() > 0) data.put("audio_refs", refs);
         }
         String exact = data.toString();
@@ -102,6 +92,69 @@ final class DeliveryStore {
         update.put("payload", exact);
         db().update("outbox", update, KEY, item.key());
         return exact;
+    }
+
+    private JSONArray references(Item item) throws JSONException, ReceiverClient.Failure {
+        JSONArray refs = new JSONArray();
+        if (item.span != null && item.last > item.first) {
+            try (Cursor chunks = db().rawQuery("SELECT id,first_frame,last_frame FROM outbox"
+                    + " WHERE kind='audio' AND span=? AND first_frame<CAST(? AS INTEGER) AND last_frame>CAST(? AS INTEGER)"
+                    + " ORDER BY first_frame,id LIMIT 129",
+                    new String[]{item.span, Long.toString(item.last), Long.toString(item.first)})) {
+                while (chunks.moveToNext()) {
+                    if (refs.length() == 128) throw new ReceiverClient.Failure("TOO_MANY_AUDIO_REFS", false);
+                    long first = chunks.getLong(1);
+                    long from = Math.max(first, item.first);
+                    refs.put(new JSONObject().put("object_id", chunks.getString(0)).put("start_frame", from - first)
+                            .put("frame_count", Math.min(chunks.getLong(2), item.last) - from));
+                }
+            }
+        }
+        return refs;
+    }
+
+    // Only v2 payloads can predate the seal. A persisted payload may already have reached the Receiver.
+    void reconcileLegacyReferences() {
+        SQLiteDatabase db = db();
+        try (Cursor rows = db.rawQuery(SELECT + " WHERE reference_review=1 AND " + REFERENCES_READY
+                + " ORDER BY rowid LIMIT 32", null)) {
+            while (rows.moveToNext()) {
+                Item item = new Item(rows);
+                int review = 0;
+                try {
+                    JSONArray before = new JSONObject(item.payload).optJSONArray("audio_refs");
+                    if (!sameReferences(before, references(item))) {
+                        if ("event".equals(item.kind)) appendReferenceRevision(item);
+                        else review = 2;
+                    }
+                } catch (JSONException | ReceiverClient.Failure invalid) {
+                    review = 2;
+                }
+                db.execSQL("UPDATE outbox SET reference_review=? WHERE " + KEY,
+                        new Object[]{review, item.kind, item.id, item.revision});
+            }
+        }
+    }
+
+    static boolean sameReferences(JSONArray before, JSONArray after) throws JSONException {
+        if (before == null) return after.length() == 0;
+        if (before.length() != after.length()) return false;
+        for (int i = 0; i < before.length(); i++) {
+            JSONObject old = before.getJSONObject(i), complete = after.getJSONObject(i);
+            if (!old.getString("object_id").equals(complete.getString("object_id"))
+                    || old.getLong("start_frame") != complete.getLong("start_frame")
+                    || old.getLong("frame_count") != complete.getLong("frame_count")) return false;
+        }
+        return true;
+    }
+
+    private void appendReferenceRevision(Item item) {
+        // Copy only the latest revision. Any newer revision already describes a newer event state.
+        db().execSQL("INSERT INTO outbox(kind,id,revision,span,start_ms,end_ms,first_frame,last_frame,label)"
+                + " SELECT kind,id,revision+1,span,start_ms,end_ms,first_frame,last_frame,label FROM outbox"
+                + " WHERE kind='event' AND id=? AND revision=?"
+                + " AND NOT EXISTS(SELECT 1 FROM outbox newer WHERE newer.kind='event'"
+                + " AND newer.id=outbox.id AND newer.revision>outbox.revision)", new Object[]{item.id, item.revision});
     }
 
     private static Object utc(Long millis) {
@@ -172,12 +225,14 @@ final class DeliveryStore {
     String summary() {
         try (Cursor totals = db().rawQuery("SELECT SUM(state IN ('WAITING','BLOCKED')),"
                 + " SUM(CASE WHEN state IN ('WAITING','BLOCKED') THEN bytes ELSE 0 END),"
-                + " SUM(state IN ('ACK','PURGING','PURGED')),SUM(error IS NOT NULL),MAX(stored_at) FROM outbox", null);
+                + " SUM(state IN ('ACK','PURGING','PURGED')),SUM(error IS NOT NULL),MAX(stored_at),"
+                + " SUM(reference_review=2) FROM outbox", null);
              Cursor errors = db().rawQuery("SELECT error,COUNT(*) FROM outbox WHERE error IS NOT NULL"
                      + " GROUP BY error ORDER BY COUNT(*) DESC,error", null)) {
             totals.moveToFirst();
             StringBuilder details = new StringBuilder();
             while (errors.moveToNext()) details.append("\n").append(errors.getString(0)).append(": ").append(errors.getLong(1));
+            if (totals.getLong(5) > 0) details.append("\nСтарые записи с неполными ссылками: ").append(totals.getLong(5));
             String date = totals.isNull(4) ? "—" : totals.getString(4);
             return "Ожидают: " + totals.getLong(0) + " · " + totals.getLong(1) + " байт\nДоставлено: " + totals.getLong(2)
                     + "\nС ошибками: " + totals.getLong(3) + "\nПоследняя доставка: " + date + details;

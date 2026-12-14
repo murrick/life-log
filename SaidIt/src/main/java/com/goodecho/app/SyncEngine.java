@@ -78,6 +78,8 @@ final class SyncEngine {
             SharedPreferences prefs = settings(context);
             // Recover an interrupted purge before considering new cleanup or a network request.
             cleanup(archive, store, prefs);
+            if (stopped) return false;
+            store.reconcileLegacyReferences();
             if (prefs.getBoolean("identity_paused", false)) return false;
             ReceiverCredentials config;
             try { config = ReceiverCredentials.load(context); }

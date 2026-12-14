@@ -537,7 +537,7 @@ final class LocalArchive {
             closeObservation(observedEnd);
             note("UNKNOWN", observedEnd, lastFrame);
         } else closeObservation(Math.max(lastFrame, observedEnd));
-        index.change("spans", span, values("end_frame", Math.max(lastFrame, observedEnd)));
+        index.sealSpan(span, Math.max(lastFrame, observedEnd));
         span = null;
         position = null;
     }

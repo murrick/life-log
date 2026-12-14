@@ -14,7 +14,7 @@ final class EventIndex extends SQLiteOpenHelper {
     private final Context app;
 
     EventIndex(Context context) {
-        super(context, new java.io.File(context.getNoBackupFilesDir(), "lifelog-events.db").getPath(), null, 2);
+        super(context, new java.io.File(context.getNoBackupFilesDir(), "lifelog-events.db").getPath(), null, 3);
         app = context.getApplicationContext();
     }
 
@@ -42,11 +42,13 @@ final class EventIndex extends SQLiteOpenHelper {
                 + "end_utc INTEGER, first INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL)");
         db.execSQL("CREATE INDEX chunk_span ON chunks(span, state, first, last)");
         OutboxSchema.install(db);
+        OutboxSchema.installReferenceFinalization(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int from, int to) {
-        if (from != 1 || to != 2) throw new IllegalStateException("Unsupported Event Store upgrade");
-        OutboxSchema.install(db);
+        if (to != 3 || from < 1 || from > 2) throw new IllegalStateException("Unsupported Event Store upgrade");
+        if (from == 1) OutboxSchema.install(db);
+        OutboxSchema.installReferenceFinalization(db);
     }
 
     static String id() { return UUID.randomUUID().toString(); }
@@ -81,8 +83,16 @@ final class EventIndex extends SQLiteOpenHelper {
             db.execSQL("UPDATE gaps SET result='INTERRUPTED' WHERE result='PENDING'");
             db.execSQL("UPDATE events SET state='INCOMPLETE' WHERE state IN ('OPEN','PROVISIONAL_END','RESUMED')");
             OutboxSchema.closingObservation(db, null);
+            // Startup recovery runs before the archive worker can open another span.
+            db.execSQL("UPDATE spans SET refs_sealed=1 WHERE refs_sealed=0");
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
+    }
+
+    void sealSpan(String id, long endFrame) {
+        getWritableDatabase().execSQL("UPDATE spans SET end_frame=?,refs_sealed=1 WHERE id=?",
+                new Object[]{endFrame, id});
+        scheduleDelivery();
     }
 
     void closeObservation(String id, long utc, long frame) {

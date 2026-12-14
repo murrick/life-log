@@ -39,6 +39,14 @@ final class OutboxSchema {
                 "INSERT INTO outbox(kind,id,start_ms,end_ms,label) VALUES('observation',NEW.id,NEW.utc,NEW.end_utc,'CAPTURE_GAP')");
     }
 
+    static void installReferenceFinalization(SQLiteDatabase db) {
+        db.execSQL("ALTER TABLE spans ADD COLUMN refs_sealed INTEGER NOT NULL DEFAULT 0");
+        db.execSQL("ALTER TABLE outbox ADD COLUMN reference_review INTEGER NOT NULL DEFAULT 0");
+        db.execSQL("UPDATE outbox SET reference_review=1 WHERE kind IN ('event','observation')"
+                + " AND payload IS NOT NULL AND span IS NOT NULL AND last_frame>first_frame");
+        db.execSQL("CREATE INDEX outbox_audio_range ON outbox(span,first_frame,id) WHERE kind='audio'");
+    }
+
     static void closingObservation(SQLiteDatabase db, String id) {
         db.execSQL("INSERT OR IGNORE INTO outbox(kind,id,span,start_ms,end_ms,first_frame,last_frame,label)"
                 + " SELECT 'observation',id,span,utc,end_utc,first,last,state FROM observations"
