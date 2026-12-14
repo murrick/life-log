@@ -78,7 +78,6 @@ def interval(body, open_ended=False):
 def upload_descriptor(body, maximums):
     fields(body, ("schema_version", "source", "format", "media_type", "size_bytes", "sha256", "start_utc", "end_utc"),
            ("session_id", "span_id", "start_frame", "frame_count", "sample_rate_hz"))
-    interval(body)
     for key, pattern in (("format", r"[a-z0-9][a-z0-9._+-]{0,31}"),
                          ("media_type", r"audio/[a-z0-9][a-z0-9.+-]{0,63}"), ("sha256", r"[a-f0-9]{64}")):
         if not isinstance(body[key], str) or not re.fullmatch(pattern, body[key]):
@@ -91,6 +90,7 @@ def upload_descriptor(body, maximums):
         raise Error(413, "FILE_TOO_LARGE")
     capture = {"session_id", "span_id", "start_frame", "frame_count", "sample_rate_hz"}
     if source == "CAPTURE":
+        interval(body)
         if not capture <= body.keys():
             raise Error(400, "INVALID_DESCRIPTOR")
         uid(body["session_id"])
@@ -98,8 +98,13 @@ def upload_descriptor(body, maximums):
         if integer(body["start_frame"]) + integer(body["frame_count"], 1) > MAX_INT:
             raise Error(400, "INVALID_DESCRIPTOR")
         integer(body["sample_rate_hz"], 1)
-    elif capture & body.keys():
-        raise Error(400, "INVALID_DESCRIPTOR")
+    else:
+        if capture & body.keys():
+            raise Error(400, "INVALID_DESCRIPTOR")
+        start = utc(body["start_utc"]) if body["start_utc"] is not None else None
+        end = utc(body["end_utc"]) if body["end_utc"] is not None else None
+        if start is not None and end is not None and end < start:
+            raise Error(400, "INVALID_DESCRIPTOR")
     return body
 
 

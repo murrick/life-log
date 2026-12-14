@@ -229,6 +229,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.receive(body, size, digest)
                 form.finish()
                 self.verify_hash(digest, descriptor, repeated=True)
+                store.check_file(old)
                 row = old
         finally:
             if token:

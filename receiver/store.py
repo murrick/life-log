@@ -168,7 +168,6 @@ class Store:
                     raise Error(409, "OBJECT_CONFLICT")
                 if row["status"] != "STORED":
                     raise Error(409, "UPLOAD_IN_PROGRESS")
-                self.check_file(row)
                 return row, None
             self._check_rows(db, uid, "objects")
             if sum(self._usage(db, uid).values()) + descriptor["size_bytes"] > user["quota_bytes"]:
@@ -208,8 +207,17 @@ class Store:
     def check_file(self, row):
         try:
             path = self.object_path(row["token"])
-            if path.is_file() and path.stat().st_size == row["size_bytes"]:
-                return
+            digest = hashlib.sha256()
+            with path.open("rb") as file:
+                remaining = row["size_bytes"]
+                while remaining:
+                    block = file.read(min(remaining, 64 * 1024))
+                    if not block:
+                        break
+                    digest.update(block)
+                    remaining -= len(block)
+                if remaining == 0 and not file.read(1) and digest.hexdigest() == row["sha256"]:
+                    return
         except OSError:
             pass
         raise Error(503, "STORED_FILE_UNAVAILABLE")

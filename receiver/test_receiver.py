@@ -181,6 +181,44 @@ class ReceiverChecks(unittest.TestCase):
         self.assertEqual(actual, {descriptor["sha256"], hashlib.sha256(self.wav).hexdigest()})
         self.assertEqual(self.call("GET", "usage")[1]["reserved_bytes"], 0)
 
+    def test_durable_ack_rejects_same_size_corruption(self):
+        key, descriptor = uid(), self.descriptor(self.opus)
+        code, first = self.upload(key, descriptor, self.opus)
+        self.assertEqual(code, 201)
+        status_path = f"objects/{key}/status"
+        self.assertEqual(self.call("GET", status_path), (200, first))
+
+        file, = (self.root / "objects").glob("*.audio")
+        altered = bytes([self.opus[0] ^ 1]) + self.opus[1:]
+        file.write_bytes(altered)
+        self.assertEqual(file.stat().st_size, first["size_bytes"])
+
+        error = (503, {"error": "STORED_FILE_UNAVAILABLE"})
+        self.assertEqual(self.call("GET", status_path), error)
+        self.assertEqual(self.upload(key, descriptor, self.opus), error)
+        self.assertEqual(file.read_bytes(), altered)
+        self.assertEqual(self.call("GET", "usage")[1]["stored_bytes"], len(altered))
+
+    def test_manual_import_accepts_unknown_recording_times(self):
+        base = self.descriptor(self.wav, capture=False)
+        for start, end, client in ((None, None, "alpha"), (START, None, "alpha"), (None, END, "beta")):
+            with self.subTest(start=start, end=end):
+                key = uid()
+                descriptor = dict(base, start_utc=start, end_utc=end)
+                code, first = self.upload(key, descriptor, self.wav, client)
+                self.assertEqual(code, 201)
+                self.assertEqual(self.upload(key, descriptor, self.wav, client), (200, first))
+                with sqlite3.connect(self.root / "receiver.sqlite3") as db:
+                    stored, = db.execute("SELECT descriptor FROM objects WHERE object_id=?", (key,)).fetchone()
+                self.assertEqual(json.loads(stored), descriptor)
+
+        invalid = (400, {"error": "INVALID_DESCRIPTOR"})
+        self.assertEqual(self.upload(uid(), dict(base, start_utc=END, end_utc=START), self.wav), invalid)
+        self.assertEqual(self.upload(uid(), dict(base, start_utc=None, end_utc="unknown"), self.wav), invalid)
+        capture = self.descriptor(self.opus)
+        for field in ("start_utc", "end_utc"):
+            self.assertEqual(self.upload(uid(), {**capture, field: None}, self.opus), invalid)
+
     def test_lost_ack_restart_and_concurrent_quota(self):
         key, descriptor = uid(), self.descriptor(self.opus)
         with self.socket_upload(key, descriptor, self.opus, full=True):
